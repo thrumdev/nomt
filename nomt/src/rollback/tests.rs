@@ -157,7 +157,7 @@ fn truncate_works() {
         ],
         |_, _| {},
     );
-    rollback.commit(delta).unwrap();
+    rollback.commit(vec![delta]).unwrap();
 
     // We want to see the old values for all the keys that have been changed during the commit.
     let traceback = rollback.truncate(1).unwrap().unwrap();
@@ -224,7 +224,7 @@ fn without_tentative_preserve_prior() {
         ],
         |_, _| {},
     );
-    rollback.commit(delta).unwrap();
+    rollback.commit(vec![delta]).unwrap();
 
     // We want to see the old values for all the keys that have been changed during the commit.
     let traceback = rollback.truncate(1).unwrap().unwrap();
@@ -282,7 +282,7 @@ fn delta_builder_doesnt_load_read_then_write_priors() {
     );
 
     rollback
-        .commit(delta)
+        .commit(vec![delta])
         // This will panic if the delta builder attempts to load from store the prior value for
         // key_1.
         .unwrap();
@@ -313,7 +313,7 @@ fn rollback_writeout_start_and_end() {
     for _ in 0..MAX_ROLLBACK_LOG_LEN + 1 {
         let builder = rollback.delta_builder_inner(store.async_reader());
         let delta = builder.finalize(vec![], |_, _| {});
-        rollback.commit(delta).unwrap();
+        rollback.commit(vec![delta]).unwrap();
     }
 
     // expected prune of oldest delta. The manifest gets the range left after pruning.
@@ -333,7 +333,7 @@ fn rollback_writeout_start_and_end() {
     // expected prune of oldest delta
     let builder = rollback.delta_builder_inner(store.async_reader());
     let delta = builder.finalize(vec![], |_, _| {});
-    rollback.commit(delta).unwrap();
+    rollback.commit(vec![delta]).unwrap();
 
     let wa = rollback.writeout_start();
     assert_eq!(wa.rollback_start_live, 3);
@@ -380,7 +380,7 @@ fn rollback_writeout_truncate_to_empty_after_prune() {
     for expected_start in [1, 2, 3] {
         let builder = rollback.delta_builder_inner(store.async_reader());
         rollback
-            .commit(builder.finalize(vec![], |_, _| {}))
+            .commit(vec![builder.finalize(vec![], |_, _| {})])
             .unwrap();
         let wa = rollback.writeout_start();
         assert_eq!(
