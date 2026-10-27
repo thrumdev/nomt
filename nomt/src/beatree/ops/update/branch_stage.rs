@@ -403,11 +403,7 @@ fn run_worker(
         branch_updater.digest(&mut new_branch_state)?
     {
         has_extended_range = false;
-        if worker_params
-            .range
-            .high
-            .is_some_and(|high| cutoff >= high)
-        {
+        if worker_params.range.high.is_some_and(|high| cutoff >= high) {
             has_extended_range = true;
             request_range_extension(&mut worker_params, &mut new_branch_state.branches_tracker);
         }
