@@ -534,7 +534,7 @@ where
     F: FnOnce() -> anyhow::Result<R> + Send,
 {
     tokio::task::block_in_place(|| {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| task()))
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(task))
             .unwrap_or_else(|e| panic_to_err(panic_context, e))
     })
 }

@@ -278,7 +278,7 @@ impl<T: HashAlgorithm> Nomt<T> {
 
     /// Returns a recent root of the trie.
     pub fn root(&self) -> Root {
-        self.shared.lock().root.clone()
+        self.shared.lock().root
     }
 
     /// Returns true if the trie has no items in it.
