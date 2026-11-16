@@ -715,7 +715,7 @@ impl<H: NodeHasher> PageWalker<H> {
 
         // If the stack is empty or the page is a child of the root,
         // elision and the carrying of elided children do not occur.
-        if self.stack.is_empty() || stack_page.page_id.parent_page_id() == ROOT_PAGE_ID {
+        if self.stack.is_empty() || stack_page.page_id.depth() <= 1 {
             push_updated(&mut self.output_pages, stack_page);
             return;
         }
