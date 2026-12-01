@@ -324,8 +324,8 @@ impl<T: HashAlgorithm> Nomt<T> {
     /// Create a new [`Session`] object with the given parameters.
     ///
     /// This will block if there are any ongoing commits or rollbacks. Multiple sessions may
-    /// coexist. A thread that already holds a live session doesn't wait for a commit or rollback
-    /// queued behind it, which would deadlock.
+    /// coexist. A thread that already holds a live session on this database doesn't wait for a
+    /// commit or rollback queued behind it, which would deadlock.
     ///
     /// The [`Session`] is a read-only handle on the database and is used to create a changeset to
     /// be applied to the database. Sessions provide read interfaces and additionally coordinate
@@ -515,12 +515,12 @@ thread_local! {
     /// Live sessions on this thread, counted per database. A database is identified by the
     /// address of its access lock, which a live session keeps allocated. A session stays on the
     /// thread that created it.
-    static THREAD_SESSIONS: RefCell<Vec<(usize, Arc<AtomicUsize>)>> =
+    static THREAD_SESSIONS: RefCell<Vec<(*const RwLock<()>, Arc<AtomicUsize>)>> =
         const { RefCell::new(Vec::new()) };
 }
 
 fn thread_has_live_session(lock: &Arc<RwLock<()>>) -> bool {
-    let database = Arc::as_ptr(lock) as usize;
+    let database = Arc::as_ptr(lock);
     THREAD_SESSIONS.with(|sessions| {
         sessions
             .borrow()
@@ -531,11 +531,10 @@ fn thread_has_live_session(lock: &Arc<RwLock<()>>) -> bool {
 
 /// The count of this thread's live sessions on the database of `lock`.
 fn thread_sessions(lock: &Arc<RwLock<()>>) -> Arc<AtomicUsize> {
-    let database = Arc::as_ptr(lock) as usize;
+    let database = Arc::as_ptr(lock);
     THREAD_SESSIONS.with(|sessions| {
         let mut sessions = sessions.borrow_mut();
-        // Forget databases this thread has no session on anymore. Only this thread increments
-        // its counts, so a zero stays zero until the entry is looked up again.
+        // Forget databases this thread has no session on anymore.
         sessions.retain(|(key, count)| *key == database || count.load(Ordering::Relaxed) > 0);
         match sessions.iter().find(|(key, _)| *key == database) {
             Some((_, count)) => count.clone(),
@@ -554,8 +553,8 @@ fn thread_sessions(lock: &Arc<RwLock<()>>) -> Arc<AtomicUsize> {
 /// readers wait behind it. That commit waits for every live session, so a thread opening a second
 /// session on the same database would deadlock; such a thread takes the read lock recursively,
 /// past the queued writer. Every other thread waits, so overlapping sessions can't hold a commit
-/// off indefinitely. Sessions on other databases don't count: they would let a thread that holds
-/// one skip the queue of every database it touches.
+/// off indefinitely. Sessions on other databases don't count, so a thread that holds a session on
+/// one database and opens one on another waits behind that database's queued commit.
 ///
 /// Which thread holds a session is only known from where it was created, so the guard, and with
 /// it the session, must not move to another thread.
@@ -611,9 +610,10 @@ impl Drop for SessionAccessGuard {
 /// movable::<nomt::Session<nomt::hasher::Blake3Hasher>>();
 /// ```
 ///
-/// A commit or rollback waits for every live session, and only the thread that holds one may
-/// open another while a commit is waiting. A session held by a different thread than the one
-/// that created it would let that thread wait behind the commit that is waiting for it.
+/// A commit or rollback waits for every live session, and only a thread that holds one on the
+/// same database may open another while a commit is waiting. A session held by a different thread
+/// than the one that created it would let that thread wait behind the commit that is waiting for
+/// it.
 pub struct Session<T> {
     store: Store,
     actuals_concurrency: usize,
@@ -1192,34 +1192,56 @@ mod tests {
         is_sync::<crate::Session<Blake3Hasher>>();
     }
 
-    #[test]
-    fn session_opens_while_commit_waits_for_another_session() {
-        use super::{KeyReadWrite, Nomt, Options, SessionParams};
-
-        let dir = tempfile::tempdir().unwrap();
-        let mut o = Options::new();
+    fn open_test_db(dir: &tempfile::TempDir) -> std::sync::Arc<crate::Nomt<Blake3Hasher>> {
+        let mut o = crate::Options::new();
         o.path(dir.path());
         o.hashtable_buckets(4096);
         o.io_workers(1);
-        let nomt = std::sync::Arc::new(Nomt::<Blake3Hasher>::open(o).unwrap());
-        let key = [1; 32];
+        std::sync::Arc::new(crate::Nomt::open(o).unwrap())
+    }
 
-        let first = nomt.begin_session(SessionParams::default());
+    /// Commit a write of `[1]` to `key` from another thread, and return once that commit is
+    /// queued for the write lock behind the caller's live session.
+    fn queue_commit(
+        nomt: &std::sync::Arc<crate::Nomt<Blake3Hasher>>,
+        key: crate::KeyPath,
+    ) -> std::thread::JoinHandle<()> {
         let committer = std::thread::spawn({
             let nomt = nomt.clone();
             move || {
-                nomt.begin_session(SessionParams::default())
-                    .finish(vec![(key, KeyReadWrite::Write(Some(vec![1])))])
+                nomt.begin_session(crate::SessionParams::default())
+                    .finish(vec![(key, crate::KeyReadWrite::Write(Some(vec![1])))])
                     .unwrap()
                     .commit(&nomt)
                     .unwrap()
             }
         });
-
-        // Wait until the commit is queued for the write lock behind `first`.
         while nomt.access_lock.try_read().is_some() {
             std::thread::yield_now();
         }
+        committer
+    }
+
+    /// Give `thread` a chance to finish before the caller lets a queued commit through.
+    fn let_run(thread: &std::thread::JoinHandle<impl Sized>) {
+        for _ in 0..10_000 {
+            if thread.is_finished() {
+                break;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn session_opens_while_commit_waits_for_another_session() {
+        use super::SessionParams;
+
+        let dir = tempfile::tempdir().unwrap();
+        let nomt = open_test_db(&dir);
+        let key = [1; 32];
+
+        let first = nomt.begin_session(SessionParams::default());
+        let committer = queue_commit(&nomt, key);
 
         // Neither may wait behind the queued commit: it waits for `first`, held by this thread.
         let second = nomt.begin_session(SessionParams::default());
@@ -1232,33 +1254,14 @@ mod tests {
 
     #[test]
     fn session_held_on_another_database_does_not_skip_a_queued_commit() {
-        use super::{KeyReadWrite, Nomt, Options, SessionParams};
+        use super::SessionParams;
 
-        let open = |dir: &tempfile::TempDir| {
-            let mut o = Options::new();
-            o.path(dir.path());
-            o.hashtable_buckets(4096);
-            o.io_workers(1);
-            std::sync::Arc::new(Nomt::<Blake3Hasher>::open(o).unwrap())
-        };
         let (dir, other_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let (nomt, other) = (open(&dir), open(&other_dir));
+        let (nomt, other) = (open_test_db(&dir), open_test_db(&other_dir));
         let key = [1; 32];
 
         let first = nomt.begin_session(SessionParams::default());
-        let committer = std::thread::spawn({
-            let nomt = nomt.clone();
-            move || {
-                nomt.begin_session(SessionParams::default())
-                    .finish(vec![(key, KeyReadWrite::Write(Some(vec![1])))])
-                    .unwrap()
-                    .commit(&nomt)
-                    .unwrap()
-            }
-        });
-        while nomt.access_lock.try_read().is_some() {
-            std::thread::yield_now();
-        }
+        let committer = queue_commit(&nomt, key);
 
         // This thread holds a session, but on another database. Its session and its read on
         // `nomt` must still queue behind the commit.
@@ -1274,12 +1277,7 @@ mod tests {
                 (read, session_read)
             }
         });
-        for _ in 0..10_000 {
-            if reader.is_finished() {
-                break;
-            }
-            std::thread::yield_now();
-        }
+        let_run(&reader);
         drop(first);
 
         committer.join().unwrap();
@@ -1288,30 +1286,14 @@ mod tests {
 
     #[test]
     fn session_on_another_thread_waits_for_queued_commit() {
-        use super::{KeyReadWrite, Nomt, Options, SessionParams};
+        use super::SessionParams;
 
         let dir = tempfile::tempdir().unwrap();
-        let mut o = Options::new();
-        o.path(dir.path());
-        o.hashtable_buckets(4096);
-        o.io_workers(1);
-        let nomt = std::sync::Arc::new(Nomt::<Blake3Hasher>::open(o).unwrap());
+        let nomt = open_test_db(&dir);
         let key = [1; 32];
 
         let first = nomt.begin_session(SessionParams::default());
-        let committer = std::thread::spawn({
-            let nomt = nomt.clone();
-            move || {
-                nomt.begin_session(SessionParams::default())
-                    .finish(vec![(key, KeyReadWrite::Write(Some(vec![1])))])
-                    .unwrap()
-                    .commit(&nomt)
-                    .unwrap()
-            }
-        });
-        while nomt.access_lock.try_read().is_some() {
-            std::thread::yield_now();
-        }
+        let committer = queue_commit(&nomt, key);
 
         // This thread holds no session, so its session must queue behind the commit, or a
         // stream of overlapping sessions could hold the commit off indefinitely.
@@ -1323,12 +1305,7 @@ mod tests {
                     .unwrap()
             }
         });
-        for _ in 0..10_000 {
-            if reader.is_finished() {
-                break;
-            }
-            std::thread::yield_now();
-        }
+        let_run(&reader);
         drop(first);
 
         committer.join().unwrap();
