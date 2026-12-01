@@ -52,6 +52,11 @@ use nomt_core::page_id::MAX_CHILD_INDEX;
 /// and will be constructed on the fly when needed.
 pub const PAGE_ELISION_THRESHOLD: u64 = 20;
 
+// A page of the last depth covers the last 4 bits of a key path, so it holds at most 16 leaves
+// and is never stored. That is relied upon: `PageId::encode`, which names a page in the hash
+// table, is not unique at that depth.
+const _: () = assert!(PAGE_ELISION_THRESHOLD > 16);
+
 /// Bitfield used to note which child pages are elided and thus require on-the-fly reconstruction.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ElidedChildren {
