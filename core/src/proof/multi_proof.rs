@@ -169,7 +169,10 @@ impl MultiProof {
     /// Note that the path proofs produced within a [`crate::witness::Witness`] are not guaranteed
     /// to be ordered, so the input should be sorted lexicographically by the terminal path prior
     /// to calling this function.
-    pub fn from_path_proofs(path_proofs: Vec<PathProof>) -> Self {
+    ///
+    /// Path proofs of the same terminal, which the ordering puts next to each other, are taken
+    /// once.
+    pub fn from_path_proofs(mut path_proofs: Vec<PathProof>) -> Self {
         // A multi-proof can be viewed by associating each terminal node
         // with its first n uniquely related siblings from its path proof,
         // followed by all necessary siblings that are not derivable from
@@ -203,6 +206,12 @@ impl MultiProof {
         //
         // `siblings` will follow this structure for each bisection
         // |common siblings| ext siblings in the left bisection | ext siblings in the right bisection |
+
+        // Two proofs of one terminal have nothing that tells them apart: the traversal below
+        // would step past the end of their paths looking for the bit where they differ.
+        path_proofs.dedup_by(|b, a| {
+            a.siblings.len() == b.siblings.len() && a.terminal.path() == b.terminal.path()
+        });
 
         if path_proofs.is_empty() {
             return MultiProof {
@@ -2100,5 +2109,57 @@ mod tests {
 
         value["paths"][0]["terminal"]["Terminator"]["depth"] = 300.into();
         assert!(serde_json::from_value::<MultiProof>(value).is_err());
+    }
+    // Two keys can end at the same terminal, and a caller that proves each of them hands the
+    // same path proof in twice. This used to index past the end of the terminal's path.
+    #[test]
+    fn multiproof_from_path_proofs_of_the_same_terminal() {
+        // An empty trie: every key ends at the terminator at the root.
+        let absent = PathProof {
+            terminal: PathProofTerminal::Terminator(TriePosition::new()),
+            siblings: vec![],
+        };
+        let multi = MultiProof::from_path_proofs(vec![absent.clone(), absent.clone()]);
+        assert_eq!(multi, MultiProof::from_path_proofs(vec![absent]));
+        let verified = verify::<Blake3Hasher>(&multi, TERMINATOR).unwrap();
+        assert!(verified.confirm_nonexistence(&[0x00; 32]).unwrap());
+        assert!(verified.confirm_nonexistence(&[0xff; 32]).unwrap());
+
+        // Two leaves under the root.
+        let left = LeafData {
+            key_path: [0x00; 32],
+            value_hash: [1; 32],
+        };
+        let right = LeafData {
+            key_path: [0xff; 32],
+            value_hash: [2; 32],
+        };
+        let left_node = Blake3Hasher::hash_leaf(&left);
+        let right_node = Blake3Hasher::hash_leaf(&right);
+        let root = Blake3Hasher::hash_internal(&InternalData {
+            left: left_node,
+            right: right_node,
+        });
+        let left_proof = PathProof {
+            terminal: PathProofTerminal::Leaf(left.clone()),
+            siblings: vec![right_node],
+        };
+        let right_proof = PathProof {
+            terminal: PathProofTerminal::Leaf(right.clone()),
+            siblings: vec![left_node],
+        };
+
+        let once = MultiProof::from_path_proofs(vec![left_proof.clone(), right_proof.clone()]);
+        let repeated = MultiProof::from_path_proofs(vec![
+            left_proof.clone(),
+            left_proof,
+            right_proof.clone(),
+            right_proof.clone(),
+            right_proof,
+        ]);
+        assert_eq!(repeated, once);
+        let verified = verify::<Blake3Hasher>(&repeated, root).unwrap();
+        assert!(verified.confirm_value(&left).unwrap());
+        assert!(verified.confirm_value(&right).unwrap());
     }
 }
