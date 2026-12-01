@@ -152,17 +152,27 @@ fn session(u: &mut Unstructured, state: &mut State) -> Result<()> {
     let db_root = state.db.root().into_inner();
     let base_model = base.map_or(&state.committed, |i| &state.slots[i].model);
     let base_root = base.map_or(db_root, |i| root_of(&state.slots[i].model));
-    // Sessions see the overlays on top of the DB, so the DB must still be at the state the chain
-    // was built on. nomt does not check this and panics while seeking if it is not.
-    if chain
-        .last()
-        .is_some_and(|&i| state.slots[i].prev_root != db_root)
-    {
-        return Ok(());
-    }
+    // Sessions see the overlays on top of the DB, so the DB must still be at the state the oldest
+    // overlay of the chain was built on: the DB as it was when that overlay's session began, or
+    // that overlay's parent, committed last.
+    let stale = chain.last().is_some_and(|&i| {
+        let oldest = &state.slots[i];
+        match oldest.db_root_version {
+            Some(version) => version != state.root_version,
+            None => state.last_committed_overlay != oldest.parent,
+        }
+    });
 
     let session = state.db.begin_session(params);
     assert_eq!(session.prev_root().into_inner(), base_root);
+    if stale {
+        let key = state.keys.first().copied().unwrap_or_default();
+        session.warm_up(key);
+        assert!(session.read(key).is_err());
+        assert!(session.prove(key).is_err());
+        assert!(session.finish(Vec::new()).is_err());
+        return Ok(());
+    }
 
     let mut accesses = BTreeMap::<KeyPath, KeyReadWrite>::new();
     for _ in 0..u.int_in_range(0..=16)? {
