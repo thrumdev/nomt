@@ -223,3 +223,85 @@ fn a_rehash_marker_that_was_not_written_is_ignored() {
     std::fs::remove_file(&marker).unwrap();
     assert_eq!(open(&path), Ok(root));
 }
+
+/// Opens the directory, which holds what an interrupted creation left, commits to it and opens
+/// it again.
+fn assert_created(path: &Path) {
+    let db = Nomt::<Blake3Hasher>::open(options(path)).expect("the creation was not finished");
+    assert!(db.is_empty());
+    let root = commit(&db, 1);
+    drop(db);
+    assert_eq!(open(path), Ok(root));
+    assert!(!path.join(".creating").exists());
+}
+
+// A crash while a database is created used to leave a directory that was neither empty, so no
+// database was created in it, nor a database, so it could not be opened.
+#[test]
+fn an_interrupted_creation_is_finished() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Only the lock file.
+    let path = dir.path().join("lock_only");
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join(".lock"), []).unwrap();
+    assert_created(&path);
+
+    // `meta` created and not written, as a version without the marker left it.
+    let path = dir.path().join("empty_meta");
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join(".lock"), []).unwrap();
+    std::fs::write(path.join("meta"), []).unwrap();
+    assert_created(&path);
+
+    // The marker, with every prefix of the files a creation makes, in order.
+    let (complete, _) = {
+        let path = dir.path().join("complete");
+        (
+            path.clone(),
+            Nomt::<Blake3Hasher>::open(options(&path)).unwrap(),
+        )
+    };
+    let files = ["meta", "ht", "wal", "ln", "bbn"];
+    for made in 0..=files.len() {
+        let path = dir.path().join(format!("made_{made}"));
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join(".lock"), []).unwrap();
+        std::fs::write(path.join(".creating"), []).unwrap();
+        for file in &files[..made] {
+            std::fs::copy(complete.join(file), path.join(file)).unwrap();
+        }
+        // The last of them may be cut short.
+        if made > 0 {
+            let last = path.join(files[made - 1]);
+            let len = std::fs::metadata(&last).unwrap().len();
+            OpenOptions::new()
+                .write(true)
+                .open(&last)
+                .unwrap()
+                .set_len(len / 2)
+                .unwrap();
+        }
+        assert_created(&path);
+    }
+}
+
+// Only a directory that is known to hold no database is created in.
+#[test]
+fn a_directory_with_other_files_is_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Files that are not a database's.
+    let path = dir.path().join("foreign");
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("notes.txt"), "keep me").unwrap();
+    assert!(open(&path).is_err());
+    assert_eq!(std::fs::read(path.join("notes.txt")).unwrap(), b"keep me");
+
+    // A database that lost its meta: its other files hold data and must not be made anew.
+    let (path, _) = database(&dir);
+    let ln = std::fs::read(path.join("ln")).unwrap();
+    std::fs::write(path.join("meta"), []).unwrap();
+    assert!(open(&path).is_err());
+    assert_eq!(std::fs::read(path.join("ln")).unwrap(), ln);
+}

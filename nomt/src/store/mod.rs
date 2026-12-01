@@ -12,7 +12,6 @@ use crate::{
     rollback::Rollback,
     ValueHasher,
 };
-use flock::Flock;
 use meta::Meta;
 use nomt_core::{page_id::PageId, trie::KeyPath};
 use parking_lot::Mutex;
@@ -70,18 +69,14 @@ impl Drop for CommitPoisonGuard<'_> {
 impl Store {
     /// Open the store with the provided `Options`.
     pub fn open(o: &crate::Options, page_pool: PagePool, metrics: Metrics) -> anyhow::Result<Self> {
-        let db_dir_fd;
-        let flock;
-
-        let should_create = !o.path.exists() || is_directory_empty(o.path.as_path())?;
-        if should_create {
-            // NB: note TOCTOU here. Deemed acceptable for this case.
-            (db_dir_fd, flock) = create(&page_pool, &o)?;
+        // The lock is taken before the directory is looked at, so that no other instance can
+        // create a database in it in between.
+        std::fs::create_dir_all(&o.path)?;
+        let db_dir_fd = std::fs::File::open(&o.path)?;
+        let flock = flock::Flock::lock(&o.path, ".lock")?;
+        if holds_no_database(&o.path)? {
+            create(&page_pool, &o, &db_dir_fd)?;
         } else {
-            let mut options = OpenOptions::new();
-            options.read(true);
-            db_dir_fd = options.open(&o.path)?;
-            flock = flock::Flock::lock(&o.path, ".lock")?;
             bitbox::finish_pending_rehash(&o.path, &page_pool)?;
         }
         let db_dir_fd = Arc::new(db_dir_fd);
@@ -432,23 +427,52 @@ pub struct DirtyPage {
     pub bucket: BucketInfo,
 }
 
-/// Creates and initializes a new empty database at the specified path.
-///
-/// This function:
-/// - Creates all necessary directories along the path
-/// - Locks the directory
-/// - Initializes required database files
-/// - Returns a file descriptor for the database directory along with a lock handle.
-///
-/// The database directory must not exist when calling this function.
-fn create(page_pool: &PagePool, o: &crate::Options) -> anyhow::Result<(File, Flock)> {
-    // Create the directory and its parent directories.
-    std::fs::create_dir_all(&o.path)?;
-    let db_dir_fd = std::fs::File::open(&o.path)?;
+/// The file that marks a directory whose database is being created.
+const CREATING_MARKER: &str = ".creating";
 
-    // It's important that the lock is taken before creating modifying the directory contents.
-    // Because otherwise different instances could fight for changes.
-    let flock = Flock::lock(&o.path, ".lock")?;
+/// The files of a database that `create` makes.
+const CREATED_FILES: [&str; 5] = ["meta", "ht", "wal", "ln", "bbn"];
+
+/// Whether the directory, which must be locked, holds no database yet: either nothing was
+/// created in it, or a creation was interrupted. Nothing can have been committed to it then.
+fn holds_no_database(path: &std::path::Path) -> std::io::Result<bool> {
+    let mut names = std::collections::BTreeSet::new();
+    for entry in std::fs::read_dir(path)? {
+        names.insert(entry?.file_name());
+    }
+    if names.contains(std::ffi::OsStr::new(CREATING_MARKER)) {
+        return Ok(true);
+    }
+    // The lock file is made by locking, before anything else.
+    names.remove(std::ffi::OsStr::new(".lock"));
+    if names.is_empty() {
+        return Ok(true);
+    }
+    // A creation interrupted before there was a marker: `meta` is the first file, and it is
+    // made empty and then written.
+    Ok(names.len() == 1
+        && names.contains(std::ffi::OsStr::new("meta"))
+        && std::fs::metadata(path.join("meta"))?.len() == 0)
+}
+
+/// Creates and initializes a new empty database in the given directory, which must be locked
+/// and must hold no database (see [`holds_no_database`]).
+///
+/// The marker file is there for as long as the files are being made. An interrupted creation
+/// leaves it behind, and the next open creates the database anew. Without it, such a directory
+/// was taken for a database and failed to open ever after.
+fn create(page_pool: &PagePool, o: &crate::Options, db_dir_fd: &File) -> anyhow::Result<()> {
+    let marker = o.path.join(CREATING_MARKER);
+    std::fs::File::create(&marker)?;
+    db_dir_fd.sync_all()?;
+
+    // What an interrupted creation left is made anew.
+    for name in CREATED_FILES {
+        match std::fs::remove_file(o.path.join(name)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => (),
+        }
+    }
 
     let meta_fd = std::fs::File::create(o.path.join("meta"))?;
     let meta = Meta::create_new(o.bitbox_seed, o.bitbox_num_pages);
@@ -458,15 +482,13 @@ fn create(page_pool: &PagePool, o: &crate::Options) -> anyhow::Result<(File, Flo
     bitbox::create(o.path.clone(), o.bitbox_num_pages, o.preallocate_ht)?;
     beatree::create(&o.path)?;
 
-    // As the last step, sync the directory. This makes sure that the directory is properly
-    // written to disk.
+    // Sync the directory. This makes sure that the files are properly written to disk.
     db_dir_fd.sync_all()?;
-    Ok((db_dir_fd, flock))
-}
 
-fn is_directory_empty(path: &std::path::Path) -> std::io::Result<bool> {
-    let mut entries = std::fs::read_dir(path)?;
-    Ok(entries.next().is_none())
+    // The database is complete: take the marker away, as the last step.
+    std::fs::remove_file(&marker)?;
+    db_dir_fd.sync_all()?;
+    Ok(())
 }
 
 #[cfg(test)]
