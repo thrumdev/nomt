@@ -84,6 +84,31 @@ fn meta_u32(path: &Path, offset: u64) -> u32 {
     u32::from_le_bytes(bytes)
 }
 
+// A read at the end of a file does not fail. A leaf file that has lost its tail used to open,
+// and to answer with whatever the read buffer held.
+#[test]
+fn a_file_shorter_than_the_manifest_says_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    // One commit, so that neither file has a free list, whose pages would be missed first.
+    let path = dir.path().join("db");
+    commit(&Nomt::open(options(&path)).unwrap(), 1);
+    assert_eq!((meta_u32(&path, 8), meta_u32(&path, 16)), (0, 0));
+
+    for file in ["ln", "bbn"] {
+        let original = std::fs::read(path.join(file)).unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(path.join(file))
+            .unwrap()
+            .set_len(4096)
+            .unwrap();
+        let err = open(&path).expect_err("opened with a truncated file");
+        assert!(err.contains("the manifest says"), "{file}: {err}");
+        std::fs::write(path.join(file), original).unwrap();
+    }
+    assert!(open(&path).is_ok());
+}
+
 // The WAL of the current sync is replayed when the database is opened. A bucket number in it
 // used to index the meta map unchecked.
 #[test]

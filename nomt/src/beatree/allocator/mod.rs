@@ -59,11 +59,21 @@ impl Store {
         free_list_head: Option<PageNumber>,
     ) -> anyhow::Result<Self> {
         let file_size = file.metadata()?.size() as usize;
+        let max_bump = PageNumber((file_size / PAGE_SIZE) as u32);
+        // Every page below `bump` has been handed out, and the file is grown before a page is.
+        // A shorter file has lost pages: a read of one of them does not fail, it reaches the
+        // end of the file.
+        anyhow::ensure!(
+            bump.0 <= max_bump.0,
+            "the file holds {} pages, but the manifest says {} are in use",
+            max_bump.0,
+            bump.0,
+        );
 
         let sync = StoreSync {
             free_list: FreeList::read(page_pool, &file, free_list_head)?,
             bump,
-            max_bump: PageNumber((file_size / PAGE_SIZE) as u32),
+            max_bump,
         };
 
         Ok(Store {

@@ -518,8 +518,12 @@ fn branch_stage_inner(input: StageInputs) -> TestResult {
         .map(|(k, raw_pn)| (k.inner, Some(PageNumber(raw_pn as u32))))
         .collect();
 
+    // The store is opened as one in which every separator's page is in use, so the file
+    // must be that long. It is sparse.
     let bbn_fd = tempfile::tempfile().unwrap();
-    bbn_fd.set_len(BRANCH_NODE_SIZE as u64).unwrap();
+    bbn_fd
+        .set_len((SEPARATORS.len() * BRANCH_NODE_SIZE) as u64)
+        .unwrap();
     let bbn_fd = Arc::new(bbn_fd);
 
     let bbn_store = Store::open(
