@@ -42,14 +42,16 @@ pub fn finish_lookup_blocking(
     key: Key,
     leaf: &LeafNode,
     leaf_store: &StoreReader,
-) -> Option<Vec<u8>> {
-    leaf.get(&key).map(|(v, is_overflow)| {
-        if is_overflow {
-            overflow::read_blocking(v, leaf_store)
-        } else {
-            v.to_vec()
-        }
-    })
+) -> std::io::Result<Option<Vec<u8>>> {
+    leaf.get(&key)
+        .map(|(v, is_overflow)| {
+            if is_overflow {
+                overflow::read_blocking(v, leaf_store)
+            } else {
+                Ok(v.to_vec())
+            }
+        })
+        .transpose()
 }
 
 /// Find the associated value associated with the key in the given leaf node, if any.
@@ -87,14 +89,14 @@ pub fn lookup_blocking(
         Some(leaf) => leaf,
         None => {
             let leaf = Arc::new(LeafNode {
-                inner: leaf_store.query(leaf_pn),
+                inner: leaf_store.query(leaf_pn)?,
             });
             leaf_cache.insert(leaf_pn, leaf.clone());
             leaf
         }
     };
 
-    Ok(finish_lookup_blocking(key, &leaf, leaf_store))
+    Ok(finish_lookup_blocking(key, &leaf, leaf_store)?)
 }
 
 /// Binary search a branch node for the child node containing the key. This returns the last child

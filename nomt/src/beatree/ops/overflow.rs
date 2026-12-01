@@ -178,7 +178,7 @@ fn needed_pages(size: usize) -> usize {
 }
 
 /// Read a large value from pages referenced by an overflow cell using blocking I/O.
-pub fn read_blocking(cell: &[u8], leaf_reader: &StoreReader) -> Vec<u8> {
+pub fn read_blocking(cell: &[u8], leaf_reader: &StoreReader) -> std::io::Result<Vec<u8>> {
     let (value_size, _, cell_pages) = decode_cell(cell);
     let total_pages = total_needed_pages(value_size);
 
@@ -188,7 +188,7 @@ pub fn read_blocking(cell: &[u8], leaf_reader: &StoreReader) -> Vec<u8> {
     page_numbers.extend(cell_pages);
 
     for i in 0..total_pages {
-        let page = leaf_reader.query(page_numbers[i]);
+        let page = leaf_reader.query(page_numbers[i])?;
         let (page_pns, bytes) = parse_page(&page);
         page_numbers.extend(page_pns);
         value.extend(bytes);
@@ -197,7 +197,7 @@ pub fn read_blocking(cell: &[u8], leaf_reader: &StoreReader) -> Vec<u8> {
     assert_eq!(page_numbers.len(), total_pages);
     assert_eq!(value.len(), value_size);
 
-    value
+    Ok(value)
 }
 
 /// A non-blocking reader for an overflow value.
@@ -299,7 +299,11 @@ impl AsyncReader {
 /// Iterate all pages related to an overflow cell and push onto a free-list.
 ///
 /// This only logically deletes the pages.
-pub fn delete(cell: &[u8], leaf_reader: &StoreReader, freed: &mut Vec<PageNumber>) {
+pub fn delete(
+    cell: &[u8],
+    leaf_reader: &StoreReader,
+    freed: &mut Vec<PageNumber>,
+) -> std::io::Result<()> {
     let (value_size, _, cell_pages) = decode_cell(cell);
     let total_pages = total_needed_pages(value_size);
 
@@ -307,7 +311,7 @@ pub fn delete(cell: &[u8], leaf_reader: &StoreReader, freed: &mut Vec<PageNumber
     freed.extend(cell_pages);
 
     for i in 0..total_pages {
-        let page = leaf_reader.query(freed[start + i]);
+        let page = leaf_reader.query(freed[start + i])?;
         let (page_pns, bytes) = parse_page(&page);
         freed.extend(page_pns);
 
@@ -319,6 +323,7 @@ pub fn delete(cell: &[u8], leaf_reader: &StoreReader, freed: &mut Vec<PageNumber
     }
 
     assert_eq!(freed.len() - start, total_pages);
+    Ok(())
 }
 
 fn parse_page<'a>(page: &'a FatPage) -> (impl Iterator<Item = PageNumber> + 'a, &'a [u8]) {

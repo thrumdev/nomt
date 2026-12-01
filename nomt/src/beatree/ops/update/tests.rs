@@ -298,7 +298,7 @@ fn is_valid_leaf_stage_output(
         }
 
         let Some(new_pn) = new_pn else { continue };
-        let page = leaf_reader.query(new_pn);
+        let page = leaf_reader.query(new_pn).unwrap();
         let leaf_node = LeafNode { inner: page };
 
         let n = leaf_node.n();

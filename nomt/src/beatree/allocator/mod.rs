@@ -73,8 +73,8 @@ impl Store {
     }
 
     /// Reads the page with the specified page number. Blocks the current thread.
-    pub fn query(&self, page_pool: &PagePool, pn: PageNumber) -> FatPage {
-        io::read_page(page_pool, &self.file, pn.0 as u64).unwrap()
+    pub fn query(&self, page_pool: &PagePool, pn: PageNumber) -> std::io::Result<FatPage> {
+        io::read_page(page_pool, &self.file, pn.0 as u64)
     }
 
     /// Create an I/O command for querying a page by number.
@@ -156,7 +156,7 @@ impl StoreReader {
     }
 
     /// Reads the page with the specified page number. Blocks the current thread.
-    pub fn query(&self, pn: PageNumber) -> FatPage {
+    pub fn query(&self, pn: PageNumber) -> std::io::Result<FatPage> {
         self.metrics.count(Metric::LnReads);
         self.store.query(&self.page_pool, pn)
     }
