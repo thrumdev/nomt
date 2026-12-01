@@ -584,11 +584,14 @@ impl Drop for SessionAccessGuard {
 /// open another while a commit is waiting. A session held by a different thread than the one
 /// that created it would let that thread wait behind the commit that is waiting for it.
 pub struct Session<T> {
-    store: Store,
     actuals_concurrency: usize,
     merkle_updater: Updater,
     metrics: Metrics,
     rollback_delta: Option<rollback::ReverseDeltaBuilder>,
+    // Note: this needs to be after rollback_delta in declaration order. Dropping the builder
+    // waits for its worker, whose lookups may still need I/O. When the session outlives the
+    // `Nomt`, this can be the last handle on the store, and dropping it shuts the I/O pool down.
+    store: Store,
     overlay: LiveOverlay,
     witness_mode: WitnessMode,
     // Note: this needs to be after rollback_delta and merkle_updater in declaration order,

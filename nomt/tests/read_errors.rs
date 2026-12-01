@@ -231,3 +231,39 @@ fn dropping_a_session_after_a_failed_prior_read_does_not_panic() {
     });
     assert_eq!(db.read(account_path(7)).unwrap(), Some(vec![1; 8]));
 }
+
+// The lookup of a prior value that overflows its leaf needs more reads after the first. A
+// session dropped after its `Nomt` may hold the last handle on the store, and the I/O pool
+// shuts down with that handle: the session must wait for the lookup before it lets go of it.
+#[test]
+fn a_session_dropped_after_the_database_does_not_hang() {
+    let dir = tempfile::tempdir().unwrap();
+    let path: PathBuf = dir.path().into();
+    let db = open(&path, true);
+    commit(
+        &db,
+        vec![
+            (LARGE, KeyReadWrite::Write(Some(vec![7; 40_000]))),
+            ([0x01; 32], KeyReadWrite::Write(Some(vec![1]))),
+            ([0xf1; 32], KeyReadWrite::Write(Some(vec![2]))),
+        ],
+    );
+    drop(db);
+
+    for preserve in [false, true] {
+        let path = path.clone();
+        within("dropping the session after the database", move || {
+            let db = open(&path, true);
+            let session = db.begin_session(SessionParams::default());
+            drop(db);
+            if preserve {
+                session.preserve_prior_value(LARGE);
+            }
+            drop(session);
+        });
+    }
+
+    // Everything is released: the database opens again.
+    let db = open(&path, true);
+    assert_eq!(db.read(LARGE).unwrap(), Some(vec![7; 40_000]));
+}
