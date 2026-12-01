@@ -229,6 +229,53 @@ impl<'a> BranchNodeView<'a> {
         u16::from_le_bytes(self.inner[8..10].try_into().unwrap())
     }
 
+    /// Check that the fields of a node read from disk describe a node that fits its page.
+    ///
+    /// Every other accessor trusts them: with a field out of range it reads past the node, or
+    /// past the page.
+    pub fn validate(&self) -> Result<(), String> {
+        let n = self.n() as usize;
+        let prefix_len = self.prefix_len() as usize;
+        if n == 0 {
+            return Err("it has no separators".to_string());
+        }
+        if self.prefix_compressed() as usize > n {
+            return Err(format!(
+                "{} of its {n} separators are marked as sharing the prefix",
+                self.prefix_compressed(),
+            ));
+        }
+        if prefix_len > 256 {
+            return Err(format!("its prefix has {prefix_len} bits"));
+        }
+
+        // The cells follow the header, and the node pointers end the page.
+        let cells_end = BRANCH_NODE_HEADER_SIZE + n * 2;
+        let pointers_start = match BRANCH_NODE_SIZE.checked_sub(n * 4) {
+            Some(pointers_start) if cells_end <= pointers_start => pointers_start,
+            _ => return Err(format!("{n} separators do not fit in a page")),
+        };
+
+        // Each cell is the bit offset at which a separator ends.
+        let mut separators_len = 0;
+        for i in 0..n {
+            let end = self.cell(i);
+            if end < separators_len || end - separators_len > 256 {
+                return Err(format!(
+                    "separator {i} ends at bit {end}, the one before it at bit {separators_len}"
+                ));
+            }
+            separators_len = end;
+        }
+        if cells_end + (prefix_len + separators_len).div_ceil(8) > pointers_start {
+            return Err(format!(
+                "a prefix of {prefix_len} bits and separators of {separators_len} bits \
+                 run into the node pointers"
+            ));
+        }
+        Ok(())
+    }
+
     pub fn cell(&self, i: usize) -> usize {
         let cell_offset = BRANCH_NODE_HEADER_SIZE + (i * 2);
         u16::from_le_bytes(self.inner[cell_offset..][..2].try_into().unwrap()) as usize
