@@ -79,11 +79,17 @@ struct Shared {
 }
 
 impl Shared {
-    fn set_root(&mut self, root: Root) {
+    /// Record a commit that the store has completed.
+    ///
+    /// The root moves only now, so that `Nomt::root` never names a commit that failed. Nothing
+    /// can interleave between the checks a commit makes on this state and this call: the commit
+    /// holds the access lock exclusively.
+    fn committed(&mut self, root: Root, marker: Option<OverlayMarker>) {
         if self.root != root {
             self.root_version += 1;
         }
         self.root = root;
+        self.last_commit_marker = marker;
     }
 }
 
@@ -866,37 +872,7 @@ impl FinishedSession {
     /// committed.
     pub fn commit<T: HashAlgorithm>(self, nomt: &Nomt<T>) -> Result<(), anyhow::Error> {
         let _write_guard = self.take_global_guard.then(|| nomt.access_lock.write());
-
-        {
-            let mut shared = nomt.shared.lock();
-            if shared.root != self.prev_root {
-                anyhow::bail!(
-                    "Changeset no longer valid (expected previous root {:?}, got {:?})",
-                    self.prev_root,
-                    shared.root
-                );
-            }
-            if !self
-                .parent_overlay
-                .is_base_current(shared.root_version, shared.last_commit_marker.as_ref())
-            {
-                anyhow::bail!(
-                    "Changeset no longer valid (the database left root {:?} and returned to it)",
-                    self.prev_root,
-                );
-            }
-            shared.set_root(Root(self.merkle_output.root));
-            shared.last_commit_marker = None;
-        }
-
-        nomt.store.commit(
-            self.value_transaction.into_iter(),
-            nomt.page_cache.clone(),
-            self.merkle_output
-                .updated_pages
-                .into_frozen_iter(/* into_overlay */ false),
-            self.rollback_delta,
-        )
+        self.commit_locked(nomt)
     }
 
     /// Commit this session to disk directly without blocking.
@@ -917,9 +893,14 @@ impl FinishedSession {
         if write_guard.is_none() {
             return Ok(Some(self));
         }
+        self.commit_locked(nomt)?;
+        Ok(None)
+    }
 
+    /// Commit while the access lock is held exclusively.
+    fn commit_locked<T: HashAlgorithm>(self, nomt: &Nomt<T>) -> anyhow::Result<()> {
         {
-            let mut shared = nomt.shared.lock();
+            let shared = nomt.shared.lock();
             if shared.root != self.prev_root {
                 anyhow::bail!(
                     "Changeset no longer valid (expected previous root {:?}, got {:?})",
@@ -936,10 +917,9 @@ impl FinishedSession {
                     self.prev_root,
                 );
             }
-            shared.set_root(Root(self.merkle_output.root));
-            shared.last_commit_marker = None;
         }
 
+        let root = Root(self.merkle_output.root);
         nomt.store.commit(
             self.value_transaction.into_iter(),
             nomt.page_cache.clone(),
@@ -948,8 +928,8 @@ impl FinishedSession {
                 .into_frozen_iter(/* into_overlay */ false),
             self.rollback_delta,
         )?;
-
-        Ok(None)
+        nomt.shared.lock().committed(root, None);
+        Ok(())
     }
 }
 
@@ -963,37 +943,7 @@ impl Overlay {
     /// rollback.
     pub fn commit<T: HashAlgorithm>(self, nomt: &Nomt<T>) -> anyhow::Result<()> {
         let _write_guard = nomt.access_lock.write();
-
-        {
-            let mut shared = nomt.shared.lock();
-            if !self.parent_matches_marker(shared.last_commit_marker.as_ref()) {
-                anyhow::bail!("Overlay parent not committed");
-            }
-            if shared.root != self.prev_root() {
-                anyhow::bail!(
-                    "Changeset no longer valid (expected previous root {:?}, got {:?})",
-                    self.prev_root(),
-                    shared.root
-                );
-            }
-            if !self.is_base_current(shared.root_version) {
-                anyhow::bail!(
-                    "Changeset no longer valid (the database left root {:?} and returned to it)",
-                    self.prev_root(),
-                );
-            }
-            shared.set_root(self.root());
-            shared.last_commit_marker = Some(self.mark_committed());
-        }
-
-        let (page_changes, values, rollback_delta) = self.into_committed_changes();
-
-        nomt.store.commit(
-            values,
-            nomt.page_cache.clone(),
-            page_changes,
-            rollback_delta,
-        )
+        self.commit_locked(nomt)
     }
 
     /// Commit the changes from this overlay to the underlying database without blocking.
@@ -1011,9 +961,14 @@ impl Overlay {
         if write_guard.is_none() {
             return Ok(Some(self));
         }
+        self.commit_locked(nomt)?;
+        Ok(None)
+    }
 
+    /// Commit while the access lock is held exclusively.
+    fn commit_locked<T: HashAlgorithm>(self, nomt: &Nomt<T>) -> anyhow::Result<()> {
         {
-            let mut shared = nomt.shared.lock();
+            let shared = nomt.shared.lock();
             if !self.parent_matches_marker(shared.last_commit_marker.as_ref()) {
                 anyhow::bail!("Overlay parent not committed");
             }
@@ -1030,10 +985,10 @@ impl Overlay {
                     self.prev_root(),
                 );
             }
-            shared.set_root(self.root());
-            shared.last_commit_marker = Some(self.mark_committed());
         }
 
+        let root = self.root();
+        let marker = self.mark_committed();
         let (page_changes, values, rollback_delta) = self.into_committed_changes();
 
         nomt.store.commit(
@@ -1042,8 +997,8 @@ impl Overlay {
             page_changes,
             rollback_delta,
         )?;
-
-        Ok(None)
+        nomt.shared.lock().committed(root, Some(marker));
+        Ok(())
     }
 }
 
