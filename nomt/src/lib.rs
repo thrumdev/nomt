@@ -675,19 +675,20 @@ impl<T: HashAlgorithm> Session<T> {
     /// considered within the finished session.
     ///
     /// This function blocks until the merkle root and changeset are computed.
+    ///
+    /// Fails if I/O fails, or if the actuals are not sorted by key path or hold a key twice.
     pub fn finish(
         mut self,
         actuals: Vec<(KeyPath, KeyReadWrite)>,
     ) -> anyhow::Result<FinishedSession> {
-        if cfg!(debug_assertions) {
-            // Check that the actuals are sorted by key path.
-            for i in 1..actuals.len() {
-                assert!(
-                    actuals[i].0 > actuals[i - 1].0,
-                    "actuals are not sorted at index {}",
-                    i
-                );
-            }
+        // The merkle update and the value store both take the actuals as sorted and without
+        // duplicates. Given anything else they do not fail: they commit a root that is not the
+        // root of the stored values.
+        if let Some(i) = (1..actuals.len()).find(|&i| actuals[i].0 <= actuals[i - 1].0) {
+            anyhow::bail!(
+                "actuals are not sorted by key path, or hold a key twice, at index {}",
+                i
+            );
         }
         let merkle_update_handle = self.merkle_updater.update_and_prove::<T>(
             compact_actuals::<T>(&actuals, self.actuals_concurrency),
