@@ -14,6 +14,8 @@ const MAX_ROLLBACK_LOG_LEN: u32 = 100;
 struct MockStore {
     values: BTreeMap<KeyPath, Option<Vec<u8>>>,
     traps: BTreeSet<KeyPath>,
+    /// Key paths whose load fails with an I/O error.
+    broken: BTreeSet<KeyPath>,
 }
 
 impl MockStore {
@@ -21,7 +23,13 @@ impl MockStore {
         Self {
             values: BTreeMap::new(),
             traps: BTreeSet::new(),
+            broken: BTreeSet::new(),
         }
+    }
+
+    /// Make the load of a key path fail with an I/O error.
+    fn break_load(&mut self, key_path: KeyPath) {
+        self.broken.insert(key_path);
     }
 
     /// Insert a value into the store that will be served by `load_value`.
@@ -53,10 +61,12 @@ impl MockStore {
     }
 }
 
+type MockCompletion = (u64, std::io::Result<Option<Vec<u8>>>);
+
 struct MockStoreAsync {
     inner: MockStore,
-    completion_tx: Sender<(u64, Option<Vec<u8>>)>,
-    completion_rx: Receiver<(u64, Option<Vec<u8>>)>,
+    completion_tx: Sender<MockCompletion>,
+    completion_rx: Receiver<MockCompletion>,
 }
 
 struct MockPending;
@@ -81,7 +91,7 @@ impl AsyncPending for MockPending {
 impl LoadValueAsync for MockStoreAsync {
     type Completion = Option<Vec<u8>>;
     type Pending = MockPending;
-    type RawCompletion = (u64, Option<Vec<u8>>);
+    type RawCompletion = MockCompletion;
 
     fn start_load(
         &self,
@@ -92,9 +102,13 @@ impl LoadValueAsync for MockStoreAsync {
             panic!("the caller requested a value that was trapped by the test");
         }
 
-        let res = match self.inner.values.get(&key_path) {
-            Some(value) => value.clone(),
-            None => panic!("the caller requested a value that was not inserted by the test"),
+        let res = if self.inner.broken.contains(&key_path) {
+            Err(std::io::Error::other("injected read error"))
+        } else {
+            match self.inner.values.get(&key_path) {
+                Some(value) => Ok(value.clone()),
+                None => panic!("the caller requested a value that was not inserted by the test"),
+            }
         };
 
         self.completion_tx.send((user_data, res)).unwrap();
@@ -107,10 +121,10 @@ impl LoadValueAsync for MockStoreAsync {
     }
 
     fn process_raw_completion(
-        complete_io: (u64, Option<Vec<u8>>),
+        complete_io: MockCompletion,
     ) -> (u64, anyhow::Result<Self::Completion>) {
         let (user_data, completion) = complete_io;
-        (user_data, Ok(completion))
+        (user_data, completion.map_err(Into::into))
     }
 }
 
@@ -144,19 +158,21 @@ fn truncate_works() {
     builder.tentative_preserve_prior([1; 32]);
     builder.tentative_preserve_prior([2; 32]);
     builder.tentative_preserve_prior([3; 32]);
-    let delta = builder.finalize(
-        vec![
-            (
-                hex!("0101010101010101010101010101010101010101010101010101010101010101"),
-                KeyReadWrite::Write(Some(b"new_value1".to_vec())),
-            ),
-            (
-                hex!("0202020202020202020202020202020202020202020202020202020202020202"),
-                KeyReadWrite::Write(Some(b"new_value2".to_vec())),
-            ),
-        ],
-        |_, _| {},
-    );
+    let delta = builder
+        .finalize(
+            vec![
+                (
+                    hex!("0101010101010101010101010101010101010101010101010101010101010101"),
+                    KeyReadWrite::Write(Some(b"new_value1".to_vec())),
+                ),
+                (
+                    hex!("0202020202020202020202020202020202020202020202020202020202020202"),
+                    KeyReadWrite::Write(Some(b"new_value2".to_vec())),
+                ),
+            ],
+            |_, _| {},
+        )
+        .unwrap();
     rollback.commit(delta).unwrap();
 
     // We want to see the old values for all the keys that have been changed during the commit.
@@ -211,19 +227,21 @@ fn without_tentative_preserve_prior() {
     let rollback =
         Rollback::read(MAX_ROLLBACK_LOG_LEN, db_dir_path, Arc::new(db_dir_fd), 0, 0).unwrap();
     let builder = rollback.delta_builder_inner(store.async_reader());
-    let delta = builder.finalize(
-        vec![
-            (
-                hex!("0101010101010101010101010101010101010101010101010101010101010101"),
-                KeyReadWrite::Write(Some(b"new_value1".to_vec())),
-            ),
-            (
-                hex!("0202020202020202020202020202020202020202020202020202020202020202"),
-                KeyReadWrite::Write(Some(b"new_value2".to_vec())),
-            ),
-        ],
-        |_, _| {},
-    );
+    let delta = builder
+        .finalize(
+            vec![
+                (
+                    hex!("0101010101010101010101010101010101010101010101010101010101010101"),
+                    KeyReadWrite::Write(Some(b"new_value1".to_vec())),
+                ),
+                (
+                    hex!("0202020202020202020202020202020202020202020202020202020202020202"),
+                    KeyReadWrite::Write(Some(b"new_value2".to_vec())),
+                ),
+            ],
+            |_, _| {},
+        )
+        .unwrap();
     rollback.commit(delta).unwrap();
 
     // We want to see the old values for all the keys that have been changed during the commit.
@@ -270,16 +288,18 @@ fn delta_builder_doesnt_load_read_then_write_priors() {
     let rollback =
         Rollback::read(MAX_ROLLBACK_LOG_LEN, db_dir_path, Arc::new(db_dir_fd), 0, 0).unwrap();
     let builder = rollback.delta_builder_inner(store.async_reader());
-    let delta = builder.finalize(
-        vec![(
-            key_1,
-            KeyReadWrite::ReadThenWrite(
-                Some(b"prior_value".to_vec()),
-                Some(b"new_value1".to_vec()),
-            ),
-        )],
-        |_, _| {},
-    );
+    let delta = builder
+        .finalize(
+            vec![(
+                key_1,
+                KeyReadWrite::ReadThenWrite(
+                    Some(b"prior_value".to_vec()),
+                    Some(b"new_value1".to_vec()),
+                ),
+            )],
+            |_, _| {},
+        )
+        .unwrap();
 
     rollback
         .commit(delta)
@@ -312,7 +332,7 @@ fn rollback_writeout_start_and_end() {
     // fill the rollback with the max amount of deltas + 1
     for _ in 0..MAX_ROLLBACK_LOG_LEN + 1 {
         let builder = rollback.delta_builder_inner(store.async_reader());
-        let delta = builder.finalize(vec![], |_, _| {});
+        let delta = builder.finalize(vec![], |_, _| {}).unwrap();
         rollback.commit(delta).unwrap();
     }
 
@@ -332,7 +352,7 @@ fn rollback_writeout_start_and_end() {
 
     // expected prune of oldest delta
     let builder = rollback.delta_builder_inner(store.async_reader());
-    let delta = builder.finalize(vec![], |_, _| {});
+    let delta = builder.finalize(vec![], |_, _| {}).unwrap();
     rollback.commit(delta).unwrap();
 
     let wa = rollback.writeout_start();
@@ -380,7 +400,7 @@ fn rollback_writeout_truncate_to_empty_after_prune() {
     for expected_start in [1, 2, 3] {
         let builder = rollback.delta_builder_inner(store.async_reader());
         rollback
-            .commit(builder.finalize(vec![], |_, _| {}))
+            .commit(builder.finalize(vec![], |_, _| {}).unwrap())
             .unwrap();
         let wa = rollback.writeout_start();
         assert_eq!(
@@ -403,4 +423,79 @@ fn rollback_writeout_truncate_to_empty_after_prune() {
         .unwrap();
     assert_eq!(rollback.seglog().live_range(), (0.into(), 0.into()));
     assert!(rollback.truncate(1).unwrap().is_none());
+}
+
+fn rollback_in(temp_dir: &tempfile::TempDir) -> Rollback {
+    let db_dir_path = temp_dir.path().join("db");
+    std::fs::create_dir_all(&db_dir_path).unwrap();
+    let db_dir_fd = OpenOptions::new()
+        .read(true)
+        .open(db_dir_path.clone())
+        .unwrap();
+    Rollback::read(MAX_ROLLBACK_LOG_LEN, db_dir_path, Arc::new(db_dir_fd), 0, 0).unwrap()
+}
+
+// A prior value that cannot be read is an error of `finalize`, not a panic of the worker.
+#[test]
+fn finalize_reports_a_failed_read_of_a_preserved_prior() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let rollback = rollback_in(&temp_dir);
+
+    let mut store = MockStore::new();
+    store.insert([1; 32], Some(b"old_value1".to_vec()));
+    store.break_load([2; 32]);
+    store.insert([3; 32], Some(b"old_value3".to_vec()));
+
+    let builder = rollback.delta_builder_inner(store.async_reader());
+    builder.tentative_preserve_prior([1; 32]);
+    builder.tentative_preserve_prior([2; 32]);
+    builder.tentative_preserve_prior([3; 32]);
+    let err = builder
+        .finalize(
+            vec![([2; 32], KeyReadWrite::Write(Some(b"new".to_vec())))],
+            |_, _| {},
+        )
+        .err()
+        .expect("the delta was built without the prior value");
+    assert!(
+        format!("{err:#}").contains("injected read error"),
+        "{err:#}"
+    );
+}
+
+// The same for a prior that is only looked up when the delta is finalized.
+#[test]
+fn finalize_reports_a_failed_read_of_a_written_key() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let rollback = rollback_in(&temp_dir);
+
+    let mut store = MockStore::new();
+    store.insert([1; 32], Some(b"old_value1".to_vec()));
+    store.break_load([2; 32]);
+
+    let builder = rollback.delta_builder_inner(store.async_reader());
+    let result = builder.finalize(
+        vec![
+            ([1; 32], KeyReadWrite::Write(None)),
+            ([2; 32], KeyReadWrite::Write(None)),
+        ],
+        |_, _| {},
+    );
+    assert!(result.is_err());
+}
+
+// A builder that is dropped has no use for the priors. A failed read must not panic out of it.
+#[test]
+fn dropping_the_builder_after_a_failed_read_does_not_panic() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let rollback = rollback_in(&temp_dir);
+
+    let mut store = MockStore::new();
+    store.break_load([2; 32]);
+    store.insert([3; 32], None);
+
+    let builder = rollback.delta_builder_inner(store.async_reader());
+    builder.tentative_preserve_prior([2; 32]);
+    builder.tentative_preserve_prior([3; 32]);
+    drop(builder);
 }

@@ -177,3 +177,57 @@ fn a_failed_overflow_read_is_an_error_of_commit() {
     assert_eq!(db.root(), root);
     assert_eq!(db.read(LARGE).unwrap(), Some(vec![7; 300_000]));
 }
+
+// With rollback on, the prior value of a written key is read by a worker. A failed read there
+// is an error of `finish`, and leaves the database usable.
+#[test]
+fn a_failed_prior_read_is_an_error_of_finish() {
+    let dir = tempfile::tempdir().unwrap();
+    let path: PathBuf = dir.path().into();
+    let db = open(&path, true);
+    commit(&db, accounts());
+    let root = db.root();
+    drop(db);
+
+    let (finish, poisoned, next_root) = within("finish", {
+        let path = path.clone();
+        move || {
+            let db = open(&path, true);
+            let key = account_path(7);
+            let finish = with_failing_leaf_reads(&path, || {
+                let session = db.begin_session(SessionParams::default());
+                session.preserve_prior_value(key);
+                session
+                    .finish(vec![(key, KeyReadWrite::Write(Some(vec![2; 8])))])
+                    .map(|_| ())
+                    .map_err(|e| format!("{e:#}"))
+            });
+            // The database is as it was, and usable.
+            let poisoned = db.is_poisoned();
+            commit(&db, vec![(key, KeyReadWrite::Write(Some(vec![3; 8])))]);
+            db.rollback(1).unwrap();
+            (finish, poisoned, db.root())
+        }
+    });
+    assert!(finish.is_err(), "finish succeeded without the prior value");
+    assert!(!poisoned);
+    assert_eq!(next_root, root);
+}
+
+// A session that asked for a prior value and is dropped must not panic, whatever became of the
+// read.
+#[test]
+fn dropping_a_session_after_a_failed_prior_read_does_not_panic() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path(), true);
+    commit(&db, accounts());
+    drop(db);
+
+    let db = open(dir.path(), true);
+    with_failing_leaf_reads(dir.path(), || {
+        let session = db.begin_session(SessionParams::default());
+        session.preserve_prior_value(account_path(7));
+        drop(session);
+    });
+    assert_eq!(db.read(account_path(7)).unwrap(), Some(vec![1; 8]));
+}

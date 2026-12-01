@@ -713,7 +713,10 @@ impl<T: HashAlgorithm> Session<T> {
             }
         };
 
+        // The merkle update is joined first, whatever became of the delta: its workers must not
+        // be left running behind a session that has returned.
         let merkle_output = merkle_update_handle.join()?;
+        let rollback_delta = rollback_delta.transpose()?;
         Ok(FinishedSession {
             value_transaction: tx,
             merkle_output,
