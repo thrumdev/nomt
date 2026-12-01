@@ -284,6 +284,19 @@ fn read_marker(path: &Path) -> anyhow::Result<Option<RehashMarker>> {
     let mut bytes = Vec::new();
     fd.read_to_end(&mut bytes)
         .with_context(|| format!("failed to read {}", marker_path.display()))?;
+
+    // A marker that is short, or of zeros, was created and not written: the process stopped
+    // inside `write_marker`. The table is only replaced after that function has returned, so
+    // the old table is in place and there is no rehash to finish. Failing here would keep the
+    // database from ever being opened again.
+    if bytes.len() < MARKER_LEN || bytes.iter().all(|&byte| byte == 0) {
+        drop(fd);
+        remove_file_if_exists(&marker_path)
+            .with_context(|| format!("failed to remove {}", marker_path.display()))?;
+        sync_dir(path)?;
+        return Ok(None);
+    }
+
     Ok(Some(RehashMarker::decode(&bytes)?))
 }
 

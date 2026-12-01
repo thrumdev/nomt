@@ -202,3 +202,24 @@ fn a_damaged_free_list_is_refused() {
     }
     assert_eq!(open(&path), Ok(root));
 }
+
+// Growing the hash table writes a marker before it replaces the table. A crash between
+// creating the marker and writing it left an empty file, on which every later open failed.
+#[test]
+fn a_rehash_marker_that_was_not_written_is_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, root) = database(&dir);
+    let marker = path.join("ht.rehashing-marker");
+
+    for unwritten in [vec![], vec![0; 7], vec![0; 16]] {
+        std::fs::write(&marker, unwritten).unwrap();
+        assert_eq!(open(&path), Ok(root));
+        assert!(!marker.exists(), "the marker was left in place");
+    }
+
+    // A marker with something else in it is not one this can explain.
+    std::fs::write(&marker, [0xAB; 16]).unwrap();
+    assert!(open(&path).is_err());
+    std::fs::remove_file(&marker).unwrap();
+    assert_eq!(open(&path), Ok(root));
+}
