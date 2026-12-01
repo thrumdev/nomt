@@ -538,6 +538,10 @@ fn recover(
         }
     }
 
+    // The pages must be durable before the WAL is gone: once it is truncated, nothing else
+    // holds them.
+    ht_fd.sync_all()?;
+
     // Finally, we collapse the WAL file and fsync.
     writeout::truncate_wal(wal_fd, true)?;
 
