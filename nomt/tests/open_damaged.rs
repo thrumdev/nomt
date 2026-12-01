@@ -1,0 +1,109 @@
+//! Opening a directory whose files are damaged, or were left by an interrupted operation, must
+//! return: with an error when the database cannot be trusted, and with the database when
+//! nothing was lost. It used to panic, hang, or open with a wrong root.
+
+use nomt::{hasher::Blake3Hasher, KeyReadWrite, Nomt, Options, Root, SessionParams};
+use nomt_test_utils::account_path;
+use std::{
+    fs::OpenOptions,
+    os::unix::fs::FileExt as _,
+    path::{Path, PathBuf},
+    sync::mpsc,
+    time::Duration,
+};
+
+type Db = Nomt<Blake3Hasher>;
+
+fn options(path: &Path) -> Options {
+    let mut o = Options::new();
+    o.path(path);
+    o.commit_concurrency(1);
+    o.io_workers(1);
+    o.bitbox_seed([0; 16]);
+    o.hashtable_buckets(4096);
+    o
+}
+
+fn commit(db: &Db, value: u8) -> Root {
+    let mut actuals = (0..2000)
+        .map(|id| (account_path(id), KeyReadWrite::Write(Some(vec![value; 8]))))
+        .collect::<Vec<_>>();
+    actuals.sort_by_key(|(k, _)| *k);
+    let finished = db
+        .begin_session(SessionParams::default())
+        .finish(actuals)
+        .unwrap();
+    let root = finished.root();
+    finished.commit(db).unwrap();
+    root
+}
+
+/// A database with three commits in a new directory, closed. Returns its root.
+fn database(dir: &tempfile::TempDir) -> (PathBuf, Root) {
+    let path = dir.path().join("db");
+    let db = Nomt::open(options(&path)).unwrap();
+    commit(&db, 1);
+    commit(&db, 2);
+    let root = commit(&db, 3);
+    (path, root)
+}
+
+/// Opens the database on a thread of its own. `Err` holds the error of `open`; a panic or an
+/// open that does not return fails the test.
+fn open(path: &Path) -> Result<Root, String> {
+    let (tx, rx) = mpsc::channel();
+    let path = path.to_path_buf();
+    std::thread::spawn(move || {
+        let opened = std::panic::catch_unwind(|| {
+            Nomt::<Blake3Hasher>::open(options(&path))
+                .map(|db| db.root())
+                .map_err(|e| format!("{e:#}"))
+        });
+        let _ = tx.send(opened.map_err(|_| ()));
+    });
+    rx.recv_timeout(Duration::from_secs(30))
+        .expect("open did not return")
+        .expect("open panicked")
+}
+
+fn write_at(path: &Path, offset: u64, bytes: &[u8]) {
+    OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .write_all_at(bytes, offset)
+        .unwrap();
+}
+
+fn meta_u32(path: &Path, offset: u64) -> u32 {
+    let mut bytes = [0; 4];
+    std::fs::File::open(path.join("meta"))
+        .unwrap()
+        .read_exact_at(&mut bytes, offset)
+        .unwrap();
+    u32::from_le_bytes(bytes)
+}
+
+// The WAL of the current sync is replayed when the database is opened. A bucket number in it
+// used to index the meta map unchecked.
+#[test]
+fn a_wal_that_names_a_bucket_out_of_range_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, _) = database(&dir);
+    let sync_seqn = meta_u32(&path, 24);
+    assert_eq!(sync_seqn, 3);
+
+    for bucket in [4096u64, u64::MAX] {
+        // Start tag and sync number, one clear entry, end tag.
+        let mut wal = vec![0u8; 4096];
+        wal[0] = 1;
+        wal[1..5].copy_from_slice(&sync_seqn.to_le_bytes());
+        wal[5] = 3;
+        wal[6..14].copy_from_slice(&bucket.to_le_bytes());
+        wal[14] = 2;
+        std::fs::write(path.join("wal"), wal).unwrap();
+
+        let err = open(&path).expect_err("replayed a bucket that does not exist");
+        assert!(err.contains("bucket"), "{err}");
+    }
+}

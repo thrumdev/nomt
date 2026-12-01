@@ -465,9 +465,19 @@ fn recover(
     // Note those are not ht page numbers yet and still require additional conversion.
     let mut changed_meta_page_ixs = HashSet::new();
 
+    // The WAL is read from disk: a bucket it names is checked before it indexes anything.
+    let check_bucket = |bucket: u64, buckets: usize| {
+        anyhow::ensure!(
+            bucket < buckets as u64,
+            "the WAL names bucket {bucket}, but the hash table has {buckets} buckets"
+        );
+        Ok(())
+    };
+
     while let Some(entry) = wal_reader.read_entry()? {
         match entry {
             wal::WalEntry::Clear { bucket } => {
+                check_bucket(bucket, meta_map.len())?;
                 meta_map.set_tombstone(bucket as usize);
 
                 // Note that the meta page requires update.
@@ -480,6 +490,7 @@ fn recover(
                 elided_children,
                 bucket,
             } => {
+                check_bucket(bucket, meta_map.len())?;
                 let hash = hash_raw_page_id(page_id, &seed);
                 let meta_map_changed = meta_map.hint_not_match(bucket as usize, hash);
                 if meta_map_changed {
