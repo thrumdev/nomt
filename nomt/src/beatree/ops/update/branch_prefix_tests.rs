@@ -1,5 +1,6 @@
 use super::branch_updater::{
-    tests::make_branch, BaseBranch, BranchGauge, BranchUpdater, DigestResult, HandleNewBranch,
+    tests::{make_branch, prefixed_key},
+    BaseBranch, BranchGauge, BranchUpdater, DigestResult, HandleNewBranch,
 };
 use crate::beatree::{
     allocator::PageNumber,
@@ -271,5 +272,57 @@ fn rebuilt_nodes_keep_every_separator_and_pointer() {
             rebuilt == expected,
             "round {round}: prefix {prefix_bits} bits, insert {insert}"
         );
+    }
+}
+
+// A node whose last separators do not share its prefix. Changing the pointer of one of them
+// keeps the separators after it, a range that starts past the ones sharing the prefix. That
+// range was taken to start among those: the chunk to keep had its end before its start, which
+// underflowed a subtraction.
+#[test]
+fn separators_kept_after_an_update_past_the_shared_prefix_are_kept() {
+    // Two full nodes with different prefixes, merged: the second one's separators do not share
+    // the prefix of the first.
+    let low = |i| prefixed_key(0x00, 24, i);
+    let high = |i| prefixed_key(0xff, 24, i);
+    let left = make_branch((0..200).map(|i| (low(i), i)).collect());
+    let right = make_branch((0..200).map(|i| (high(i), 1000 + i)).collect());
+
+    let pool = PagePool::new();
+    let mut updater = BranchUpdater::new(pool.clone(), Some(BaseBranch::new(left)), Some(high(0)));
+    let mut out = Collect::default();
+    let DigestResult::NeedsMerge(_) = updater.digest(&mut out).unwrap() else {
+        panic!("expected NeedsMerge")
+    };
+    updater.reset_base(Some(BaseBranch::new(right)), None);
+    let DigestResult::Finished = updater.digest(&mut out).unwrap() else {
+        panic!("unexpected NeedsMerge")
+    };
+    out.0.sort_by_key(|(separator, _)| *separator);
+    let node = std::sync::Arc::new(out.0.remove(0).1);
+    let n = node.n() as usize;
+    let shared = node.prefix_compressed() as usize;
+    assert!(
+        shared + 2 < n,
+        "the node needs separators past the ones sharing its prefix: {shared} of {n} share it"
+    );
+
+    // For each separator past the shared ones but the last: change its pointer, and every
+    // separator and every other pointer must stay.
+    for updated in shared..n - 1 {
+        let mut expected: Vec<(Key, u32)> = (0..n)
+            .map(|i| (get_key(&node, i), node.node_pointer(i)))
+            .collect();
+        expected[updated].1 = 424242;
+
+        let mut updater =
+            BranchUpdater::new(pool.clone(), Some(BaseBranch::new(node.clone())), None);
+        updater.ingest(expected[updated].0, Some(PageNumber(424242)));
+        let mut out = Collect::default();
+        let DigestResult::Finished = updater.digest(&mut out).unwrap() else {
+            panic!("unexpected NeedsMerge")
+        };
+        assert_eq!(out.0.len(), 1);
+        assert_node_matches(&out.0[0].1, &expected);
     }
 }
