@@ -243,15 +243,7 @@ impl<T: HashAlgorithm> Nomt<T> {
     ///
     /// It is recommended to check io_uring permissions before calling this function by calling
     /// [`check_iou_permissions`]
-    pub fn open(mut o: Options) -> anyhow::Result<Self> {
-        if o.commit_concurrency == 0 {
-            anyhow::bail!("commit concurrency must be greater than zero".to_string());
-        }
-
-        if o.commit_concurrency > MAX_COMMIT_CONCURRENCY {
-            o.commit_concurrency = MAX_COMMIT_CONCURRENCY;
-        }
-
+    pub fn open(o: Options) -> anyhow::Result<Self> {
         let metrics = Metrics::new(o.metrics);
 
         let page_pool = PagePool::new();
@@ -266,7 +258,7 @@ impl<T: HashAlgorithm> Nomt<T> {
         }
 
         Ok(Self {
-            merkle_update_pool: UpdatePool::new(o.commit_concurrency, o.warm_up),
+            merkle_update_pool: UpdatePool::new(o.commit_concurrency.get(), o.warm_up),
             actuals_concurrency: o.actuals_concurrency,
             page_cache,
             page_pool,
@@ -1091,7 +1083,7 @@ pub fn check_iou_permissions() -> IoUringPermission {
 pub fn grow_hashtable(options: &Options) -> anyhow::Result<()> {
     store::grow_hashtable(
         &options.path,
-        options.bitbox_num_pages,
+        options.bitbox_num_pages.get(),
         options.preallocate_ht,
     )
 }

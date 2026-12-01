@@ -1,4 +1,7 @@
-use std::path::PathBuf;
+use std::{
+    num::{NonZeroU32, NonZeroUsize},
+    path::PathBuf,
+};
 
 /// Options when opening a [`crate::Nomt`] instance.
 #[derive(Debug)]
@@ -6,13 +9,13 @@ pub struct Options {
     /// The path to the directory where the trie is stored.
     pub(crate) path: PathBuf,
     /// The number of commit workers. Values over 64 will be rounded down to 64.
-    pub(crate) commit_concurrency: usize,
+    pub(crate) commit_concurrency: NonZeroUsize,
     pub(crate) actuals_concurrency: usize,
     /// The number of io_uring instances, or I/O threads on non-Linux platforms.
     pub(crate) io_workers: usize,
     /// Enable or disable metrics collection.
     pub(crate) metrics: bool,
-    pub(crate) bitbox_num_pages: u32,
+    pub(crate) bitbox_num_pages: NonZeroU32,
     pub(crate) bitbox_seed: [u8; 16],
     pub(crate) panic_on_sync: Option<PanicOnSyncMode>,
     pub(crate) rollback: bool,
@@ -41,11 +44,12 @@ impl Options {
 
         Self {
             path: PathBuf::from("nomt_db"),
-            commit_concurrency: 1,
+            commit_concurrency: NonZeroUsize::MIN,
             actuals_concurrency: 16,
             io_workers: 3,
             metrics: false,
-            bitbox_num_pages: 64_000,
+            // UNWRAP: not zero.
+            bitbox_num_pages: NonZeroU32::new(64_000).unwrap(),
             bitbox_seed,
             panic_on_sync: None,
             rollback: false,
@@ -71,9 +75,11 @@ impl Options {
     ///
     /// Values over 64 will be rounded down to 64.
     ///
-    /// May not be zero.
+    /// Panics if `commit_concurrency` is zero.
     pub fn commit_concurrency(&mut self, commit_concurrency: usize) {
-        self.commit_concurrency = commit_concurrency;
+        self.commit_concurrency =
+            NonZeroUsize::new(commit_concurrency.min(crate::MAX_COMMIT_CONCURRENCY))
+                .expect("commit concurrency must be greater than zero");
     }
 
     /// Set the maximum number of threads hashing actuals per session.
@@ -105,8 +111,11 @@ impl Options {
     }
 
     /// Set the number of hashtable buckets to use when creating the database.
+    ///
+    /// Panics if `hashtable_buckets` is zero.
     pub fn hashtable_buckets(&mut self, hashtable_buckets: u32) {
-        self.bitbox_num_pages = hashtable_buckets;
+        self.bitbox_num_pages = NonZeroU32::new(hashtable_buckets)
+            .expect("the number of hashtable buckets must be greater than zero");
     }
 
     /// Set the seed for the hash function used by the bitbox store.
@@ -162,7 +171,8 @@ impl Options {
     ///
     /// This does not count the memory used by the upper levels of the page
     /// cache. See [`Self::page_cache_upper_levels`]
-    /// Rounded down to the nearest byte multiple of 4096.
+    /// Rounded down to the nearest byte multiple of 4096. With zero, the cache keeps as few
+    /// pages as it can.
     ///
     /// Default: 256MiB.
     pub fn page_cache_size(&mut self, page_cache_size: usize) {
