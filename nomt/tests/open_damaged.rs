@@ -107,3 +107,40 @@ fn a_wal_that_names_a_bucket_out_of_range_is_refused() {
         assert!(err.contains("bucket"), "{err}");
     }
 }
+
+// The free list is read by following page numbers stored in the file. One that pointed back
+// into the list made the open loop forever; one beyond the file, or an item count beyond the
+// page, made it panic.
+#[test]
+fn a_damaged_free_list_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, root) = database(&dir);
+    let ln = path.join("ln");
+
+    let head = meta_u32(&path, 8);
+    assert_ne!(head, 0, "the leaf file has no free list");
+    let at = head as u64 * 4096;
+    let mut page = [0; 4096];
+    std::fs::File::open(&ln)
+        .unwrap()
+        .read_exact_at(&mut page, at)
+        .unwrap();
+
+    let damages: [(&str, u64, &[u8]); 4] = [
+        ("previous page is the page itself", 0, &head.to_le_bytes()),
+        (
+            "previous page is beyond the file",
+            0,
+            &u32::MAX.to_le_bytes(),
+        ),
+        ("more items than fit in a page", 4, &[0xFF, 0xFF]),
+        ("an item beyond the file", 6, &u32::MAX.to_le_bytes()),
+    ];
+    for (what, offset, bytes) in damages {
+        write_at(&ln, at + offset, bytes);
+        let err = open(&path).expect_err(what);
+        assert!(err.contains("free"), "{what}: {err}");
+        write_at(&ln, at, &page);
+    }
+    assert_eq!(open(&path), Ok(root));
+}

@@ -43,16 +43,31 @@ impl FreeList {
         };
 
         // restore free list from file
+        //
+        // The list is read from disk and may be damaged: every page number is checked before it
+        // is followed, and a list that leads back into itself is refused.
         let max_pn = (store_file.metadata()?.len() as usize / PAGE_SIZE) as u32;
         let mut free_list_portions = vec![];
+        let mut seen = BTreeSet::new();
         loop {
             if free_list_pn.is_nil() {
                 break;
             }
+            anyhow::ensure!(
+                free_list_pn.0 < max_pn,
+                "free list page {} is beyond the {} pages of the file",
+                free_list_pn.0,
+                max_pn,
+            );
+            anyhow::ensure!(
+                seen.insert(free_list_pn),
+                "the free list leads back to its page {}",
+                free_list_pn.0,
+            );
 
             let page = io::read_page(page_pool, store_file, free_list_pn.0 as u64)?;
 
-            let (prev, free_list) = decode_free_list_page(page, max_pn);
+            let (prev, free_list) = decode_free_list_page(page, max_pn)?;
             free_list_portions.push((free_list_pn, free_list));
             free_list_pn = prev;
         }
@@ -392,20 +407,32 @@ fn len_and_fragmented(portions: &[(PageNumber, Vec<PageNumber>)]) -> (usize, boo
 }
 
 // returns the previous PageNumber and all the PageNumbers stored in the free list page
-fn decode_free_list_page(page: FatPage, max_pn: u32) -> (PageNumber, Vec<PageNumber>) {
+fn decode_free_list_page(
+    page: FatPage,
+    max_pn: u32,
+) -> anyhow::Result<(PageNumber, Vec<PageNumber>)> {
     let free_list_page_view = FreeListPageRef(&page[..]);
 
     let prev = free_list_page_view.prev_pn();
-    let item_count = free_list_page_view.item_count();
-    let mut free_list = vec![];
-    for i in 0..item_count as usize {
+    let item_count = free_list_page_view.item_count() as usize;
+    anyhow::ensure!(
+        item_count <= MAX_PNS_PER_PAGE,
+        "free list page with {item_count} items, more than the {MAX_PNS_PER_PAGE} that fit",
+    );
+    let mut free_list = Vec::with_capacity(item_count);
+    for i in 0..item_count {
         let pn = free_list_page_view.item(i);
         // Ensure each PageNumber falls within the file bounds.
-        assert!(pn.0 < max_pn);
+        anyhow::ensure!(
+            pn.0 < max_pn,
+            "free page {} is beyond the {} pages of the file",
+            pn.0,
+            max_pn,
+        );
         free_list.push(pn);
     }
 
-    (prev, free_list)
+    Ok((prev, free_list))
 }
 
 fn encode_free_list_page(page_pool: &PagePool, prev: PageNumber, pns: &[PageNumber]) -> FatPage {
@@ -735,7 +762,7 @@ mod tests {
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].0, PageNumber(2));
 
-        let (prev_pn, free_list) = super::decode_free_list_page(result[0].1.clone(), 3);
+        let (prev_pn, free_list) = super::decode_free_list_page(result[0].1.clone(), 3).unwrap();
 
         assert_eq!(prev_pn, super::FREELIST_EMPTY);
         assert_eq!(free_list, vec![PageNumber(1)]);
