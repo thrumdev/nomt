@@ -13,3 +13,6 @@ license.workspace = true
 nomt-core = { path = "../../core"  }
 commit-batch = { path = "../commit_batch"  }
 anyhow = "1.0.81"
+
+[dev-dependencies]
+tempfile.workspace = true
