@@ -130,7 +130,17 @@ impl PageId {
         ChildPageIndex(self.path[depth])
     }
 
-    /// Encode this page ID to its disambiguated (fixed-width) representation.
+    /// Encode this page ID to a fixed-width representation.
+    ///
+    /// This is the representation that names a page on disk: the hash table is probed with it
+    /// and every stored page carries it. It must not change.
+    ///
+    /// It is the representation described in the module documentation, shifted left by another
+    /// 6 bits, so [`Self::decode`] is not its inverse. It is unique for IDs of depth up to 41.
+    /// At depth 42 it needs 259 bits and loses the top three: such an ID shares its encoding
+    /// with another ID of depth 42 or 41. A page of depth 42 must therefore never be stored. It
+    /// never is: it covers the last 4 bits of a key path, so it holds at most 16 leaves, and a
+    /// page with that few is not stored but rebuilt when needed.
     pub fn encode(&self) -> [u8; 32] {
         if self.path.len() < 10 {
             // 7 + 6*9 = 61 - max bit-width of a page with depth 9.
@@ -610,6 +620,43 @@ mod tests {
         QuickCheck::new()
             .tests(64)
             .quickcheck(property as fn(TestKeyPath) -> bool);
+    }
+
+    // `encode` is the module's representation shifted by one more child index. That is unique
+    // below the last depth, where `decode` gets every ID back.
+    #[test]
+    fn property_encode_is_unique_below_the_last_depth() {
+        fn property(case: PagePathCase) -> bool {
+            // An ID of any depth from 0 to 41.
+            let page_id = PageIdsIterator::new(case.key_path).nth(case.level).unwrap();
+            assert_eq!(page_id.depth(), case.level);
+            assert!(page_id.depth() < MAX_PAGE_DEPTH);
+
+            let unshifted = Uint::<256, 4>::from_be_bytes(page_id.encode()) >> crate::page::DEPTH;
+            assert_eq!(PageId::decode(unshifted.to_be_bytes()), Ok(page_id));
+            true
+        }
+
+        QuickCheck::new()
+            .tests(256)
+            .quickcheck(property as fn(PagePathCase) -> bool);
+    }
+
+    // At the last depth the encoding does not fit in 256 bits. These collisions are why a page
+    // of that depth must never be stored: see `PageId::encode`.
+    #[test]
+    fn encode_is_not_unique_at_the_last_depth() {
+        let deepest = |first: u8| {
+            let mut path = arrayvec::ArrayVec::new();
+            path.push(first);
+            while path.len() < MAX_PAGE_DEPTH {
+                path.push(0);
+            }
+            PageId::from_child_indices(path)
+        };
+        assert_ne!(deepest(0), deepest(16));
+        assert_eq!(deepest(0).encode(), deepest(16).encode());
+        assert_eq!(deepest(15).encode(), deepest(0).parent_page_id().encode());
     }
 
     #[test]

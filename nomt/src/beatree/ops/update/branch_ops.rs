@@ -94,9 +94,11 @@ impl BranchOpsTracker {
     pub fn push_chunk(&mut self, base: &BaseBranch, start: usize, end: usize) {
         assert!(self.valid_gauge);
 
+        // The separators of the range that share the node's prefix are kept as a chunk. A range
+        // that starts past them has none: `start` is then beyond `base_compressed_end`.
         let base_compressed_end = std::cmp::min(end, base.node.prefix_compressed() as usize);
 
-        if start != base_compressed_end {
+        if start < base_compressed_end {
             let chunk = KeepChunk {
                 start,
                 end: base_compressed_end,
@@ -119,7 +121,7 @@ impl BranchOpsTracker {
         }
 
         // Every kept uncompressed separator becomes an Insert operation.
-        for i in base_compressed_end..end {
+        for i in std::cmp::max(start, base_compressed_end)..end {
             let (key, pn) = base.key_value(i);
             self.push_insert(key, pn);
         }
