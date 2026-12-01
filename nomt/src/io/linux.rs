@@ -70,14 +70,34 @@ fn start_workers(
 
 fn run_worker(page_pool: PagePool, command_rx: Receiver<IoPacket>) {
     let mut pending: Slab<PendingIo> = Slab::with_capacity(MAX_IN_FLIGHT);
-
-    let mut ring = IoUring::<squeue::Entry, cqueue::Entry>::builder()
-        .setup_single_issuer()
-        .build(RING_CAPACITY)
-        .expect("Error building io_uring");
-
-    let (submitter, mut submit_queue, mut complete_queue) = ring.split();
     let mut retries = VecDeque::<IoPacket>::new();
+
+    let ring = IoUring::<squeue::Entry, cqueue::Entry>::builder()
+        .setup_single_issuer()
+        .build(RING_CAPACITY);
+    // The ring lives only inside this `match`. A request holds a buffer from the page pool, so
+    // the page pool must outlive the ring: dropping it first would be a use-after-free.
+    let failure = match ring {
+        Ok(mut ring) => drive_ring(&mut ring, &mut pending, &mut retries, &command_rx).err(),
+        Err(error) => Some(error),
+    };
+
+    if let Some(error) = failure {
+        fail_requests(error, pending, retries, command_rx, &page_pool);
+    }
+}
+
+/// Serve requests on the ring until the I/O pool shuts down.
+///
+/// Returns an error when the ring can no longer be used. `pending` then holds the requests that
+/// were handed to the ring and not completed, and `retries` those waiting to be resubmitted.
+fn drive_ring(
+    ring: &mut IoUring<squeue::Entry, cqueue::Entry>,
+    pending: &mut Slab<PendingIo>,
+    retries: &mut VecDeque<IoPacket>,
+    command_rx: &Receiver<IoPacket>,
+) -> std::io::Result<()> {
+    let (submitter, mut submit_queue, mut complete_queue) = ring.split();
 
     // Indicates whether the worker detected that it should shutdown.
     let mut shutdown = false;
@@ -114,15 +134,7 @@ fn run_worker(page_pool: PagePool, command_rx: Receiver<IoPacket>) {
             }
         } else if shutdown {
             // No pending IOs and we are shutting down. That means we can exit the worker.
-            //
-            // Why the `drop` here? Well, recall that the iou accepts commands parametrized with
-            // buffers. These buffers are allocated in the page pool. If the page pool is dropped
-            // before the ring is dropped, then that's a use-after-free.
-            //
-            // So in other words, we plumb `page_pool` all the way here and drop it here only to
-            // ensure safety.
-            drop(page_pool);
-            return;
+            return Ok(());
         }
 
         // 2. accept new I/O requests when slab has space & submission queue is not full.
@@ -179,9 +191,73 @@ fn run_worker(page_pool: PagePool, command_rx: Receiver<IoPacket>) {
             match submitter.submit_and_wait(wait) {
                 Ok(_submitted) => break,
                 Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => (),
-                other @ Err(_) => panic!("unexpected error: {:?}", other),
+                Err(error) => return Err(error),
             }
         }
+    }
+}
+
+/// Answer every request with an error, those in hand and those still to come, until the I/O pool
+/// shuts down.
+///
+/// A request that nobody answers leaves its sender waiting forever: the completion channel of a
+/// handle does not close when a worker goes away.
+fn fail_requests(
+    error: std::io::Error,
+    pending: Slab<PendingIo>,
+    retries: VecDeque<IoPacket>,
+    command_rx: Receiver<IoPacket>,
+    page_pool: &PagePool,
+) {
+    let fail = |command: IoCommand, completion_sender: Sender<CompleteIo>| {
+        let result = Err(std::io::Error::new(
+            error.kind(),
+            format!("the I/O worker stopped: {error}"),
+        ));
+        let _ = completion_sender.send(CompleteIo { command, result });
+    };
+
+    for (_, pending_io) in pending {
+        fail(
+            detach_buffer(pending_io.command, page_pool),
+            pending_io.completion_sender,
+        );
+    }
+    for packet in retries {
+        fail(packet.command, packet.completion_sender);
+    }
+    for packet in command_rx {
+        fail(packet.command, packet.completion_sender);
+    }
+}
+
+/// Take the buffer of a request that was handed to the ring out of circulation.
+///
+/// The kernel may still read or write that buffer after the ring is closed. Handing it back
+/// with the completion would let it be recycled for another page in the meantime. So the buffer
+/// is leaked, and the completion of a request that owned its buffer carries another one.
+fn detach_buffer(command: IoCommand, page_pool: &PagePool) -> IoCommand {
+    let kind = match command.kind {
+        IoKind::Read(fd, pn, page) => {
+            std::mem::forget(page);
+            IoKind::Read(fd, pn, page_pool.alloc_fat_page())
+        }
+        IoKind::Write(fd, pn, page) => {
+            std::mem::forget(page);
+            IoKind::Write(fd, pn, page_pool.alloc_fat_page())
+        }
+        IoKind::WriteArc(fd, pn, page) => {
+            std::mem::forget(page.clone());
+            IoKind::WriteArc(fd, pn, page)
+        }
+        IoKind::WriteShared(fd, pn, page) => {
+            std::mem::forget(page.clone());
+            IoKind::WriteShared(fd, pn, page)
+        }
+    };
+    IoCommand {
+        kind,
+        user_data: command.user_data,
     }
 }
 
