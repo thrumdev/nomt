@@ -47,6 +47,9 @@ pub fn reconstruct(
             view.bbn_pn(),
             pn
         );
+        if let Err(damage) = view.validate() {
+            bail!("branch node {pn} is damaged: {damage}");
+        }
 
         let mut branch = BranchNode::new_in(&page_pool);
         branch.as_mut_slice().copy_from_slice(node);

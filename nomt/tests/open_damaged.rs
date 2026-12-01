@@ -109,6 +109,39 @@ fn a_file_shorter_than_the_manifest_says_is_refused() {
     assert!(open(&path).is_ok());
 }
 
+// The index of branch nodes is rebuilt from the branch file when the database is opened. A node
+// with a field out of range used to index past its page.
+#[test]
+fn a_damaged_branch_node_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, root) = database(&dir);
+    let bbn = path.join("bbn");
+
+    // The first branch node in use.
+    let bbn_bump = meta_u32(&path, 20);
+    let pages = std::fs::read(&bbn).unwrap();
+    let node = (1..bbn_bump as usize)
+        .find(|pn| pages[pn * 4096..][..4] == (*pn as u32).to_le_bytes())
+        .expect("no branch node in the file");
+    let at = node as u64 * 4096;
+    let header = pages[node * 4096..][..12].to_vec();
+
+    let damages: [(&str, u64, [u8; 2]); 5] = [
+        ("separator count", 4, [0xFF, 0xFF]),
+        ("separator count", 4, [0, 0]),
+        ("compressed count", 6, [0xFF, 0xFF]),
+        ("prefix length", 8, [0xFF, 0xFF]),
+        ("end of the first separator", 10, [0xFF, 0xFF]),
+    ];
+    for (what, offset, bytes) in damages {
+        write_at(&bbn, at + offset, &bytes);
+        let err = open(&path).expect_err(what);
+        assert!(err.contains("is damaged"), "{what}: {err}");
+        write_at(&bbn, at, &header);
+    }
+    assert_eq!(open(&path), Ok(root));
+}
+
 // The WAL of the current sync is replayed when the database is opened. A bucket number in it
 // used to index the meta map unchecked.
 #[test]
