@@ -62,12 +62,13 @@ pub(super) enum DeltaBuilderCommand {
 /// Start the reverse delta builder on a thread of its own, which runs until the builder is
 /// finalized or dropped.
 ///
-/// The worker's result is the priors gathered since the last `Join`.
+/// The worker's result is the priors gathered since the last `Join`, or the error of the read
+/// that failed. The worker stops at the first failed read.
 pub(super) fn start(
     store: impl LoadValueAsync,
 ) -> (
     Sender<DeltaBuilderCommand>,
-    Receiver<TaskResult<HashMap<KeyPath, Option<Vec<u8>>>>>,
+    Receiver<TaskResult<anyhow::Result<HashMap<KeyPath, Option<Vec<u8>>>>>>,
 ) {
     let (command_tx, command_rx) = crossbeam_channel::unbounded();
     let (worker_result_tx, worker_result_rx) = crossbeam_channel::unbounded();
@@ -133,9 +134,8 @@ impl<Store: LoadValueAsync> ReverseDeltaWorker<Store> {
         &mut self,
         user_data: u64,
         maybe_completion: anyhow::Result<Store::Completion>,
-    ) {
-        // TODO handle error properly
-        let completion: Store::Completion = maybe_completion.unwrap();
+    ) -> anyhow::Result<()> {
+        let completion = maybe_completion?;
 
         // UNWRAP: completions come for occupied entries only.
         let request = self.requests.remove(&user_data).unwrap();
@@ -181,6 +181,7 @@ impl<Store: LoadValueAsync> ReverseDeltaWorker<Store> {
         } else if let Some(resubmit_id) = resubmit {
             self.resubmit_overflow(resubmit_id);
         }
+        Ok(())
     }
 
     fn resubmit_overflow(&mut self, resubmit_id: u64) {
@@ -247,7 +248,7 @@ impl<Store: LoadValueAsync> ReverseDeltaWorker<Store> {
 fn run<Store: LoadValueAsync>(
     mut worker: ReverseDeltaWorker<Store>,
     command_rx: Receiver<DeltaBuilderCommand>,
-) -> HashMap<KeyPath, Option<Vec<u8>>> {
+) -> anyhow::Result<HashMap<KeyPath, Option<Vec<u8>>>> {
     // UNWRAP: the store is always live until shutdown.
     let raw_completion_rx = worker.store.as_ref().unwrap().raw_completion_stream();
 
@@ -269,7 +270,7 @@ fn run<Store: LoadValueAsync>(
                 Err(RecvError) => unreachable!(),
                 Ok(raw_completion) => {
                     let (user_data, completion) = Store::process_raw_completion(raw_completion);
-                    worker.handle_completion(user_data, completion);
+                    worker.handle_completion(user_data, completion)?;
                     None
                 }
             },
@@ -281,7 +282,7 @@ fn run<Store: LoadValueAsync>(
                 let raw_completion = raw_completion_rx.recv().unwrap();
                 let (user_data, completion) = Store::process_raw_completion(raw_completion);
 
-                worker.handle_completion(user_data, completion);
+                worker.handle_completion(user_data, completion)?;
             }
 
             let _ = done_joining.send(worker.take_priors());
@@ -291,11 +292,11 @@ fn run<Store: LoadValueAsync>(
     // wait on outstanding completions.
     for raw_completion in raw_completion_rx {
         let (user_data, completion) = Store::process_raw_completion(raw_completion);
-        worker.handle_completion(user_data, completion);
+        worker.handle_completion(user_data, completion)?;
     }
 
     assert!(worker.is_shut_down());
-    worker.priors
+    Ok(worker.priors)
 }
 
 /// The implementation of [`LoadValueAsync`] for the real store.

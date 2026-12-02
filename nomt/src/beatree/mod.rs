@@ -163,17 +163,19 @@ impl Tree {
     }
 
     /// Lookup a key in the btree. This blocks the current thread.
-    pub fn lookup(&self, key: Key) -> Option<Vec<u8>> {
+    ///
+    /// Fails if reading a leaf or an overflow page fails.
+    pub fn lookup(&self, key: Key) -> anyhow::Result<Option<Vec<u8>>> {
         let shared = self.shared.read();
 
         // First look up in the primary staging which contains the most recent changes.
         if let Some(val) = shared.primary_staging.get(&key) {
-            return val.as_option().map(|v| v.to_vec());
+            return Ok(val.as_option().map(|v| v.to_vec()));
         }
 
         // Then check the secondary staging which is a bit older, but fresher still than the btree.
         if let Some(val) = shared.secondary_staging.as_ref().and_then(|x| x.get(&key)) {
-            return val.as_option().map(|v| v.to_vec());
+            return Ok(val.as_option().map(|v| v.to_vec()));
         }
 
         // Finally, look up in the btree.
@@ -183,7 +185,6 @@ impl Tree {
             &shared.leaf_cache,
             &shared.leaf_store_rd,
         )
-        .unwrap()
     }
 
     /// Returns a controller for the sync process. This is blocked by other `sync`s running as well

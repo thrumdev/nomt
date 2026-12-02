@@ -23,7 +23,7 @@ use crate::beatree::{
     Key, ValueChange,
 };
 use crate::io::{IoCommand, IoHandle, IoKind};
-use crate::task::{join_task_result, spawn_task};
+use crate::task::{drain_task_results, join_task_result, spawn_task};
 
 /// Tracker of all changes that happen to leaves during an update
 pub type LeavesTracker = super::NodesTracker<LeafNode>;
@@ -175,8 +175,12 @@ pub fn run(
     output.submitted_io += overflow_io;
 
     for completed in 0..num_workers {
-        let worker_output = join_task_result(&worker_result_rx, num_workers - completed - 1)?;
-        apply_worker_changes(&leaf_reader, &mut output, worker_output);
+        let remaining = num_workers - completed - 1;
+        let worker_output = join_task_result(&worker_result_rx, remaining)?;
+        if let Err(error) = apply_worker_changes(&leaf_reader, &mut output, worker_output) {
+            drain_task_results(&worker_result_rx, remaining);
+            return Err(error);
+        }
     }
 
     filter_leaves_changeset(&mut output.leaf_changeset);
@@ -188,9 +192,9 @@ fn apply_worker_changes(
     leaf_reader: &StoreReader,
     output: &mut LeafStageOutput,
     mut worker_output: LeafWorkerOutput,
-) {
+) -> std::io::Result<()> {
     for deleted_overflow_cell in worker_output.overflow_deleted.drain(..) {
-        overflow::delete(&deleted_overflow_cell, leaf_reader, &mut output.freed_pages);
+        overflow::delete(&deleted_overflow_cell, leaf_reader, &mut output.freed_pages)?;
     }
 
     for (key, leaf_entry) in &worker_output.leaves_tracker.inner {
@@ -219,6 +223,7 @@ fn apply_worker_changes(
         .extend(worker_output.leaves_tracker.extra_freed.drain(..));
 
     output.post_io_work.worker_changes.push(worker_output);
+    Ok(())
 }
 
 // Leaves changeset is created by aggregating the outcomes of multiple workers,
@@ -446,9 +451,9 @@ fn reset_leaf_base(
     has_extended_range: bool,
     prepared_leaves: &mut PreparedLeafIter,
     mut key: Key,
-) {
+) -> std::io::Result<()> {
     if !has_extended_range {
-        reset_leaf_base_fresh(
+        return reset_leaf_base_fresh(
             bbn_index,
             leaf_cache,
             leaf_reader,
@@ -457,7 +462,6 @@ fn reset_leaf_base(
             prepared_leaves,
             key,
         );
-        return;
     }
 
     // by the time we extend our range, we should've consumed all relevant leaves to our initial
@@ -484,7 +488,7 @@ fn reset_leaf_base(
                 leaf_updater,
                 prepared_leaves,
                 key,
-            )
+            )?;
         } else {
             // special case: all rightward workers deleted every last one of their nodes after the last one
             // we received from a range extension. We are now writing the new rightmost node, which
@@ -492,6 +496,7 @@ fn reset_leaf_base(
             leaf_updater.remove_cutoff();
         }
     }
+    Ok(())
 }
 
 fn reset_leaf_base_fresh(
@@ -502,7 +507,7 @@ fn reset_leaf_base_fresh(
     leaf_updater: &mut LeafUpdater,
     prepared_leaves: &mut PreparedLeafIter,
     key: Key,
-) {
+) -> std::io::Result<()> {
     // fast path: this leaf was expected to be used and prepared. avoid heavy index lookup.
     if prepared_leaves
         .peek()
@@ -524,28 +529,27 @@ fn reset_leaf_base_fresh(
         // UNWRAP: prepared leaves always have a `Some` node.
         let base = BaseLeaf::new(prepared_leaf.node.unwrap(), prepared_leaf.separator);
         leaf_updater.reset_base(Some(base), prepared_leaf.cutoff);
-        return;
+        return Ok(());
     }
 
     // slow path: unexpected leaf.
     let Some((separator, cutoff, leaf_pn)) = indexed_leaf(bbn_index, key) else {
-        return;
+        return Ok(());
     };
 
     // we intend to work on this leaf, therefore, we delete it.
     // any new leaves produced by the updater will replace it.
     leaves_tracker.delete(separator, leaf_pn, cutoff);
 
-    let base = BaseLeaf::new(
-        leaf_cache.get(leaf_pn).unwrap_or_else(|| {
-            Arc::new(LeafNode {
-                inner: leaf_reader.query(leaf_pn),
-            })
+    let node = match leaf_cache.get(leaf_pn) {
+        Some(node) => node,
+        None => Arc::new(LeafNode {
+            inner: leaf_reader.query(leaf_pn)?,
         }),
-        separator,
-    );
+    };
 
-    leaf_updater.reset_base(Some(base), cutoff);
+    leaf_updater.reset_base(Some(BaseLeaf::new(node, separator)), cutoff);
+    Ok(())
 }
 
 struct LeafWorkerOutput {
@@ -585,7 +589,7 @@ fn run_worker(
         has_extended_range,
         prepared_leaves,
         changeset[worker_params.op_range.start].0,
-    );
+    )?;
 
     for (key, op) in &changeset[worker_params.op_range.clone()] {
         // ensure key is in scope for leaf updater. if not, digest it. merge rightwards until
@@ -630,7 +634,7 @@ fn run_worker(
                 has_extended_range,
                 prepared_leaves,
                 k,
-            );
+            )?;
         }
 
         let (value_change, overflow) = match op {
@@ -662,7 +666,7 @@ fn run_worker(
             has_extended_range,
             prepared_leaves,
             cutoff,
-        );
+        )?;
     }
 
     // Now we are safe to send over our right neighbor to the left one

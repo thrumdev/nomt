@@ -235,7 +235,7 @@ impl Store {
 
     /// Loads the flat value stored under the given key.
     pub fn load_value(&self, key: KeyPath) -> anyhow::Result<Option<Vec<u8>>> {
-        Ok(self.shared.values.lookup(key))
+        self.shared.values.lookup(key)
     }
 
     /// Loads the given page, blocking the current thread.

@@ -380,8 +380,9 @@ struct WriteoutData {
 
 pub struct ReverseDeltaBuilder {
     command_tx: Sender<DeltaBuilderCommand>,
-    /// Yields the priors looked up after the `Join` in [`Self::finalize`].
-    worker_result_rx: Receiver<TaskResult<HashMap<KeyPath, Option<Vec<u8>>>>>,
+    /// Yields the priors looked up after the `Join` in [`Self::finalize`], or the error of the
+    /// read that failed.
+    worker_result_rx: Receiver<TaskResult<anyhow::Result<HashMap<KeyPath, Option<Vec<u8>>>>>>,
     finalized: bool,
 }
 
@@ -399,11 +400,13 @@ impl ReverseDeltaBuilder {
     ///
     /// This function is expected to be called before the store is modified.
     /// Priors are moved out of `actuals`, and every written value is handed to `on_write` in order.
+    ///
+    /// Fails if a prior value could not be read.
     pub fn finalize(
         mut self,
         actuals: Vec<(KeyPath, KeyReadWrite)>,
         mut on_write: impl FnMut(KeyPath, Option<Vec<u8>>),
-    ) -> Delta {
+    ) -> anyhow::Result<Delta> {
         // wait for all submitted requests to finish and take the tentative values gathered so far.
         let (join_tx, join_rx) = crossbeam_channel::bounded(1);
         let _ = self.command_tx.send(DeltaBuilderCommand::Join(join_tx));
@@ -440,14 +443,14 @@ impl ReverseDeltaBuilder {
         // Wait for the load worker to join. It returns the values of all lookups submitted in the
         // loop.
         let _ = std::mem::replace(&mut self.command_tx, crossbeam_channel::bounded(0).0);
-        let fresh_priors = join_task(&self.worker_result_rx);
+        let fresh_priors = join_task(&self.worker_result_rx)?;
 
         self.finalized = true;
 
         final_priors.extend(fresh_priors);
-        Delta {
+        Ok(Delta {
             priors: final_priors,
-        }
+        })
     }
 }
 
@@ -461,7 +464,9 @@ impl Drop for ReverseDeltaBuilder {
                 .send(DeltaBuilderCommand::Join(crossbeam_channel::unbounded().0));
 
             let _ = std::mem::replace(&mut self.command_tx, crossbeam_channel::bounded(0).0);
-            join_task(&self.worker_result_rx);
+            // Only wait for the worker to stop. Its result is of no use to a dropped builder,
+            // and neither a failed read nor a panic of the worker may panic out of a drop.
+            let _ = self.worker_result_rx.recv();
         }
     }
 }

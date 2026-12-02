@@ -63,13 +63,22 @@ pub(crate) fn join_task_result<R, E>(
 ) -> Result<R, E> {
     let result = receiver.recv().unwrap();
     if !matches!(&result, Ok(Ok(_))) {
-        for _ in 0..remaining {
-            // All siblings must stop producing I/O before the failure escapes.
-            let _ = receiver.recv().unwrap();
-        }
+        drain_task_results(receiver, remaining);
     }
     match result {
         Ok(result) => result,
         Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+/// Wait for the `remaining` sibling tasks and discard their results.
+///
+/// All siblings must stop producing I/O before a failure escapes.
+pub(crate) fn drain_task_results<R>(
+    receiver: &crossbeam_channel::Receiver<TaskResult<R>>,
+    remaining: usize,
+) {
+    for _ in 0..remaining {
+        let _ = receiver.recv().unwrap();
     }
 }

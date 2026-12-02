@@ -252,7 +252,7 @@ impl<T: HashAlgorithm> Nomt<T> {
         let store = Store::open(&o, page_pool.clone(), metrics.clone())?;
         let root_page = store.load_page(ROOT_PAGE_ID)?;
         let page_cache = PageCache::new(root_page, &o, metrics.clone());
-        let root = compute_root_node::<T>(&page_cache, &store);
+        let root = compute_root_node::<T>(&page_cache, &store)?;
 
         if o.prepopulate_page_cache {
             let io_handle = store.io_pool().make_handle();
@@ -584,11 +584,14 @@ impl Drop for SessionAccessGuard {
 /// open another while a commit is waiting. A session held by a different thread than the one
 /// that created it would let that thread wait behind the commit that is waiting for it.
 pub struct Session<T> {
-    store: Store,
     actuals_concurrency: usize,
     merkle_updater: Updater,
     metrics: Metrics,
     rollback_delta: Option<rollback::ReverseDeltaBuilder>,
+    // Note: this needs to be after rollback_delta in declaration order. Dropping the builder
+    // waits for its worker, whose lookups may still need I/O. When the session outlives the
+    // `Nomt`, this can be the last handle on the store, and dropping it shuts the I/O pool down.
+    store: Store,
     overlay: LiveOverlay,
     witness_mode: WitnessMode,
     // Note: this needs to be after rollback_delta and merkle_updater in declaration order,
@@ -713,7 +716,10 @@ impl<T: HashAlgorithm> Session<T> {
             }
         };
 
+        // The merkle update is joined first, whatever became of the delta: its workers must not
+        // be left running behind a session that has returned.
         let merkle_output = merkle_update_handle.join()?;
+        let rollback_delta = rollback_delta.transpose()?;
         Ok(FinishedSession {
             value_transaction: tx,
             merkle_output,
@@ -1025,7 +1031,10 @@ pub trait HashAlgorithm: ValueHasher + NodeHasher {}
 
 impl<T: ValueHasher + NodeHasher> HashAlgorithm for T {}
 
-fn compute_root_node<H: HashAlgorithm>(page_cache: &PageCache, store: &Store) -> Node {
+fn compute_root_node<H: HashAlgorithm>(
+    page_cache: &PageCache,
+    store: &Store,
+) -> anyhow::Result<Node> {
     // 3 cases.
     // 1: root page is empty and beatree is empty. in this case, root is the TERMINATOR.
     // 2: root page is empty and beatree has a single item. in this case, root is a leaf.
@@ -1037,7 +1046,7 @@ fn compute_root_node<H: HashAlgorithm>(page_cache: &PageCache, store: &Store) ->
 
         if left != TERMINATOR || right != TERMINATOR {
             // case 3
-            return H::hash_internal(&InternalData { left, right });
+            return Ok(H::hash_internal(&InternalData { left, right }));
         }
     }
 
@@ -1049,7 +1058,7 @@ fn compute_root_node<H: HashAlgorithm>(page_cache: &PageCache, store: &Store) ->
 
     loop {
         match iterator.next() {
-            None => return TERMINATOR, // case 1
+            None => return Ok(TERMINATOR), // case 1
             Some(beatree::iterator::IterOutput::Blocked) => {
                 // UNWRAP: when blocked, needed leaf always exists.
                 let leaf = match read_tx.load_leaf_async(
@@ -1061,6 +1070,9 @@ fn compute_root_node<H: HashAlgorithm>(page_cache: &PageCache, store: &Store) ->
                     Err(leaf_load) => {
                         // UNWRAP: `Err` indicates a request was sent.
                         let complete_io = io_handle.recv().unwrap();
+                        // A failed read leaves the buffer as it was. A root made from it
+                        // would be accepted as the root of the database.
+                        complete_io.result?;
 
                         // UNWRAP: the I/O command submitted by `load_leaf_async` is always a `Read`
                         leaf_load.finish(complete_io.command.kind.unwrap_buf())
@@ -1071,17 +1083,17 @@ fn compute_root_node<H: HashAlgorithm>(page_cache: &PageCache, store: &Store) ->
             }
             Some(beatree::iterator::IterOutput::Item(key_path, value)) => {
                 // case 2
-                return H::hash_leaf(&LeafData {
+                return Ok(H::hash_leaf(&LeafData {
                     key_path,
                     value_hash: H::hash_value(value),
-                });
+                }));
             }
             Some(beatree::iterator::IterOutput::OverflowItem(key_path, value_hash, _)) => {
                 // case 2
-                return H::hash_leaf(&LeafData {
+                return Ok(H::hash_leaf(&LeafData {
                     key_path,
                     value_hash,
-                });
+                }));
             }
         }
     }
