@@ -19,3 +19,5 @@ pub use path_proof::{
 
 mod multi_proof;
 mod path_proof;
+
+pub(crate) use path_proof::shared_bits;

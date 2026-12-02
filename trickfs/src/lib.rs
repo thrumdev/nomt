@@ -114,24 +114,22 @@ pub struct InodeData {
 }
 
 impl InodeData {
-    pub fn new_file(parent: Inode) -> Self {
+    fn new(parent: Inode, kind: fuser::FileType) -> Self {
         InodeData {
             parent,
             generation: 0,
-            kind: fuser::FileType::RegularFile,
+            kind,
             file_size: 0,
             storage: None,
         }
     }
 
+    pub fn new_file(parent: Inode) -> Self {
+        Self::new(parent, fuser::FileType::RegularFile)
+    }
+
     pub fn new_dir(parent: Inode) -> Self {
-        InodeData {
-            parent,
-            generation: 0,
-            kind: fuser::FileType::Directory,
-            file_size: 0,
-            storage: None,
-        }
+        Self::new(parent, fuser::FileType::Directory)
     }
 
     /// Returns the inode containing this one.

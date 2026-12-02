@@ -14,6 +14,59 @@ fn sort_updates_by_path(updates: &mut [proof::PathUpdate]) {
     });
 }
 
+// Verify each witnessed path proof against `prev_root`, confirm every witnessed read against the
+// verified proof, and collect sorted `PathUpdate`s for `proof::verify_update`.
+fn verified_sorted_updates(
+    witness: &nomt::Witness,
+    prev_root: nomt::Root,
+) -> Vec<proof::PathUpdate> {
+    let mut updates = Vec::new();
+    for (i, witnessed_path) in witness.path_proofs.iter().enumerate() {
+        let verified = witnessed_path
+            .inner
+            .verify::<Blake3Hasher>(&witnessed_path.path.path(), prev_root.into_inner())
+            .unwrap();
+        for read in witness
+            .operations
+            .reads
+            .iter()
+            .skip_while(|r| r.path_index != i)
+            .take_while(|r| r.path_index == i)
+        {
+            match read.value {
+                None => assert!(verified.confirm_nonexistence(&read.key).unwrap()),
+                Some(ref value_hash) => {
+                    let leaf = LeafData {
+                        key_path: read.key,
+                        value_hash: *value_hash,
+                    };
+                    assert!(verified.confirm_value(&leaf).unwrap());
+                }
+            }
+        }
+
+        let mut write_ops = Vec::new();
+        for write in witness
+            .operations
+            .writes
+            .iter()
+            .skip_while(|w| w.path_index != i)
+            .take_while(|w| w.path_index == i)
+        {
+            write_ops.push((write.key, write.value.clone()));
+        }
+
+        if !write_ops.is_empty() {
+            updates.push(proof::PathUpdate {
+                inner: verified,
+                ops: write_ops,
+            });
+        }
+    }
+    sort_updates_by_path(&mut updates);
+    updates
+}
+
 #[test]
 fn produced_witness_validity() {
     let mut accounts = 0;
@@ -54,51 +107,7 @@ fn produced_witness_validity() {
     assert_eq!(witness.operations.reads.len(), 15); // 10 existing + 5 nonexisting
     assert_eq!(witness.operations.writes.len(), 10); // 5 deletes + 5 inserts
 
-    let mut updates = Vec::new();
-    for (i, witnessed_path) in witness.path_proofs.iter().enumerate() {
-        let verified = witnessed_path
-            .inner
-            .verify::<Blake3Hasher>(&witnessed_path.path.path(), prev_root.into_inner())
-            .unwrap();
-        for read in witness
-            .operations
-            .reads
-            .iter()
-            .skip_while(|r| r.path_index != i)
-            .take_while(|r| r.path_index == i)
-        {
-            match read.value {
-                None => assert!(verified.confirm_nonexistence(&read.key).unwrap()),
-                Some(ref v) => {
-                    let leaf = LeafData {
-                        key_path: read.key,
-                        value_hash: *v,
-                    };
-                    assert!(verified.confirm_value(&leaf).unwrap());
-                }
-            }
-        }
-
-        let mut write_ops = Vec::new();
-        for write in witness
-            .operations
-            .writes
-            .iter()
-            .skip_while(|r| r.path_index != i)
-            .take_while(|r| r.path_index == i)
-        {
-            write_ops.push((write.key, write.value.clone()));
-        }
-
-        if !write_ops.is_empty() {
-            updates.push(proof::PathUpdate {
-                inner: verified,
-                ops: write_ops,
-            });
-        }
-    }
-    sort_updates_by_path(&mut updates);
-
+    let updates = verified_sorted_updates(&witness, prev_root);
     assert_eq!(
         proof::verify_update::<Blake3Hasher>(prev_root.into_inner(), &updates).unwrap(),
         new_root.into_inner(),
@@ -199,52 +208,7 @@ fn property_generated_witnesses_verify() {
 
         let (new_root, witness) = t.commit();
 
-        let mut updates = Vec::new();
-        for (i, witnessed_path) in witness.path_proofs.iter().enumerate() {
-            let verified = witnessed_path
-                .inner
-                .verify::<Blake3Hasher>(&witnessed_path.path.path(), prev_root.into_inner())
-                .unwrap();
-
-            for read in witness
-                .operations
-                .reads
-                .iter()
-                .skip_while(|r| r.path_index != i)
-                .take_while(|r| r.path_index == i)
-            {
-                match read.value {
-                    None => assert!(verified.confirm_nonexistence(&read.key).unwrap()),
-                    Some(ref value_hash) => {
-                        let leaf = LeafData {
-                            key_path: read.key,
-                            value_hash: *value_hash,
-                        };
-                        assert!(verified.confirm_value(&leaf).unwrap());
-                    }
-                }
-            }
-
-            let mut write_ops = Vec::new();
-            for write in witness
-                .operations
-                .writes
-                .iter()
-                .skip_while(|w| w.path_index != i)
-                .take_while(|w| w.path_index == i)
-            {
-                write_ops.push((write.key, write.value.clone()));
-            }
-
-            if !write_ops.is_empty() {
-                updates.push(proof::PathUpdate {
-                    inner: verified,
-                    ops: write_ops,
-                });
-            }
-        }
-        sort_updates_by_path(&mut updates);
-
+        let updates = verified_sorted_updates(&witness, prev_root);
         assert_eq!(
             proof::verify_update::<Blake3Hasher>(prev_root.into_inner(), &updates).unwrap(),
             new_root.into_inner(),

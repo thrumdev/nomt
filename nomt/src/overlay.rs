@@ -151,6 +151,57 @@ impl OverlayStatus {
     }
 }
 
+// Abstraction over the two index map types (imbl::HashMap and imbl::OrdMap) so that
+// `prune_seqn_index` can handle both.
+trait SeqnMap<K> {
+    fn remove(&mut self, key: &K) -> Option<u64>;
+    fn insert(&mut self, key: K, seqn: u64);
+}
+
+impl SeqnMap<PageId> for imbl::HashMap<PageId, u64> {
+    fn remove(&mut self, key: &PageId) -> Option<u64> {
+        imbl::HashMap::remove(self, key)
+    }
+    fn insert(&mut self, key: PageId, seqn: u64) {
+        imbl::HashMap::insert(self, key, seqn);
+    }
+}
+
+impl SeqnMap<KeyPath> for imbl::OrdMap<KeyPath, u64> {
+    fn remove(&mut self, key: &KeyPath) -> Option<u64> {
+        imbl::OrdMap::remove(self, key)
+    }
+    fn insert(&mut self, key: KeyPath, seqn: u64) {
+        imbl::OrdMap::insert(self, key, seqn);
+    }
+}
+
+// Prune all items with a sequence number less than the minimum from one index.
+fn prune_seqn_index<K: Clone>(
+    by_seqn: &mut imbl::Vector<(u64, K)>,
+    map: &mut impl SeqnMap<K>,
+    min: u64,
+) {
+    loop {
+        match by_seqn.pop_front() {
+            None => break,
+            Some((seqn, key)) if seqn >= min => {
+                by_seqn.push_front((seqn, key));
+                break;
+            }
+            Some((seqn, key)) => {
+                if let Some(got_seqn) = map
+                    .remove(&key)
+                    .filter(|&got_seqn| got_seqn != seqn && got_seqn >= min)
+                {
+                    // key has been updated since this point. reinsert.
+                    map.insert(key, got_seqn);
+                }
+            }
+        }
+    }
+}
+
 // Maps changes to sequence number.
 #[derive(Default, Clone)]
 struct Index {
@@ -166,45 +217,8 @@ impl Index {
     // Prune all items with a sequence number less than the minimum.
     // O(n) in number of pruned items.
     fn prune_below(&mut self, min: u64) {
-        loop {
-            match self.pages_by_seqn.pop_front() {
-                None => break,
-                Some((seqn, key)) if seqn >= min => {
-                    self.pages_by_seqn.push_front((seqn, key));
-                    break;
-                }
-                Some((seqn, page_id)) => {
-                    if let Some(got_seqn) = self
-                        .pages
-                        .remove(&page_id)
-                        .filter(|&got_seqn| got_seqn != seqn && got_seqn >= min)
-                    {
-                        // page_id has been updated since this point. reinsert.
-                        self.pages.insert(page_id, got_seqn);
-                    }
-                }
-            }
-        }
-
-        loop {
-            match self.values_by_seqn.pop_front() {
-                None => break,
-                Some((seqn, key)) if seqn >= min => {
-                    self.values_by_seqn.push_front((seqn, key));
-                    break;
-                }
-                Some((seqn, key)) => {
-                    if let Some(got_seqn) = self
-                        .values
-                        .remove(&key)
-                        .filter(|&got_seqn| got_seqn != seqn && got_seqn >= min)
-                    {
-                        // key has been updated since this point. reinsert.
-                        self.values.insert(key, got_seqn);
-                    }
-                }
-            }
-        }
+        prune_seqn_index(&mut self.pages_by_seqn, &mut self.pages, min);
+        prune_seqn_index(&mut self.values_by_seqn, &mut self.values, min);
     }
 
     /// Insert all the value keys in the iterator with the given sequence number.
@@ -323,21 +337,20 @@ impl LiveOverlay {
             .and_then(|parent| parent.index.pages.get(&page_id))
             .and_then(|seqn| seqn.checked_sub(self.min_seqn))
             .map(|seqn_diff| {
-                if seqn_diff as usize == self.ancestor_data.len() {
-                    self.parent
-                        .as_ref()
-                        .unwrap() // UNWRAP: parent existence checked above
-                        .data
-                        .pages
-                        .get(page_id)
-                        .unwrap() // UNWRAP: index indicates that data exists.
-                } else {
-                    self.ancestor_data[self.ancestor_data.len() - seqn_diff as usize - 1]
-                        .pages
-                        .get(page_id)
-                        .unwrap() // UNWRAP: index indicates that data exists.
-                }
+                // UNWRAP: index indicates that data exists.
+                self.data_at(seqn_diff).pages.get(page_id).unwrap()
             })
+    }
+
+    // The ancestor data `seqn_diff` commits ago. `ancestor_data` holds data for the seqn range
+    // `min_seqn..parent.seqn`; `seqn_diff == ancestor_data.len()` refers to the parent itself.
+    fn data_at(&self, seqn_diff: u64) -> &Data {
+        if seqn_diff as usize == self.ancestor_data.len() {
+            // UNWRAP: parent existence checked by the caller's index lookup.
+            self.parent.as_ref().unwrap().data.as_ref()
+        } else {
+            self.ancestor_data[self.ancestor_data.len() - seqn_diff as usize - 1].as_ref()
+        }
     }
 
     /// Get a value change by ID.
@@ -354,17 +367,8 @@ impl LiveOverlay {
     }
 
     fn value_inner(&self, key: &KeyPath, seqn_diff: u64) -> &ValueChange {
-        if seqn_diff as usize == self.ancestor_data.len() {
-            // UNWRAP: parent existence checked above
-            // UNWRAP: index indicates that data exists.
-            self.parent.as_ref().unwrap().data.values.get(key).unwrap()
-        } else {
-            // UNWRAP: index indicates that data exists.
-            self.ancestor_data[self.ancestor_data.len() - seqn_diff as usize - 1]
-                .values
-                .get(key)
-                .unwrap()
-        }
+        // UNWRAP: index indicates that data exists.
+        self.data_at(seqn_diff).values.get(key).unwrap()
     }
 
     /// Iterate all value changes within the given key bounds.
