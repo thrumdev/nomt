@@ -114,14 +114,7 @@ pub async fn run(input: UnixStream) -> Result<()> {
                             .await;
                         tracing::info!("hash table grow took {}ms", start.elapsed().as_millis());
                     };
-                    ack_and_crash(
-                        &mut stream,
-                        reqno,
-                        task,
-                        crash_delay,
-                        "hash table grow",
-                    )
-                    .await?;
+                    ack_and_crash(&mut stream, reqno, task, crash_delay, "hash table grow").await?;
                     unreachable!()
                 }
                 None => {
