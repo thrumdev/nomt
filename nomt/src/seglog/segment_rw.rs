@@ -66,10 +66,6 @@ impl SegmentFileWriter {
     pub fn file_size(&self) -> u64 {
         self.file_size
     }
-
-    pub fn into_inner(self) -> File {
-        self.file
-    }
 }
 
 pub struct SegmentFileReader {

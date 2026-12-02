@@ -100,8 +100,6 @@ unsafe impl Send for MmapStorage {}
 pub struct Inode(u64);
 
 impl Inode {
-    #[allow(dead_code)]
-    const INVALID: Inode = Inode(0);
     const ROOT: Inode = Inode(1);
 }
 

@@ -357,10 +357,7 @@ impl SegmentedLog {
         }
         self.root_dir_fd.sync_data()?;
 
-        if let Some(head_segment_writer) = self.head_segment_writer.take().take() {
-            let file = head_segment_writer.into_inner();
-            drop(file);
-        }
+        drop(self.head_segment_writer.take());
 
         // Segments do not contain an index, so we have to locate the last live record by
         // iterating over the records.

@@ -45,7 +45,6 @@ struct SeekRequest {
     page_id: Option<PageId>,
     siblings: Vec<Node>,
     state: RequestState,
-    ios: usize,
 }
 
 impl SeekRequest {
@@ -78,7 +77,6 @@ impl SeekRequest {
             page_id: None,
             siblings: Vec::new(),
             state,
-            ios: 0,
         };
 
         // The iterator must be advanced until it is blocked.
@@ -87,10 +85,6 @@ impl SeekRequest {
         };
 
         request
-    }
-
-    fn note_io(&mut self) {
-        self.ios += 1;
     }
 
     fn is_completed(&self) -> bool {
@@ -646,7 +640,6 @@ impl<H: HashAlgorithm> Seeker<H> {
                 position: request.position,
                 page_id: request.page_id,
                 siblings: request.siblings,
-                ios: request.ios,
                 terminal,
             });
         }
@@ -779,8 +772,6 @@ impl<H: HashAlgorithm> Seeker<H> {
                             Entry::Vacant(vacant) => vacant,
                         };
 
-                    request.note_io();
-
                     let load = self.page_loader.start_timed_load(page_id.clone());
                     vacant_entry.insert(vec![request_index]);
                     let slab_index = self.io_slab.insert(IoRequest::Merkle(load));
@@ -821,8 +812,6 @@ impl<H: HashAlgorithm> Seeker<H> {
                             continue;
                         }
                         Err(leaf_load) => {
-                            request.note_io();
-
                             vacant_entry.insert(vec![request_index]);
                             assert_eq!(slab_index, self.io_slab.insert(IoRequest::Leaf(leaf_load)));
                             return;
@@ -962,7 +951,6 @@ impl<H: HashAlgorithm> Seeker<H> {
 #[derive(Clone)]
 pub struct Seek {
     /// The key being sought.
-    #[allow(dead_code)]
     pub key: KeyPath,
     /// The position in the trie where the terminal node was found.
     pub position: TriePosition,
@@ -973,11 +961,6 @@ pub struct Seek {
     pub siblings: Vec<Node>,
     /// The terminal node encountered.
     pub terminal: Option<trie::LeafData>,
-    /// The number of I/Os loaded uniquely for this `Seek`.
-    /// This does not include pages loaded from the cache, or pages which were already requested
-    /// for another seek.
-    #[allow(dead_code)]
-    pub ios: usize,
 }
 
 #[cfg(test)]
