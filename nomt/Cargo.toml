@@ -17,7 +17,7 @@ parking_lot.workspace = true
 threadpool.workspace = true
 bitvec.workspace = true
 twox-hash.workspace = true
-fxhash.workspace = true
+rustc-hash.workspace = true
 crossbeam-channel.workspace = true
 slab.workspace = true
 rand = { workspace = true, optional = true }
