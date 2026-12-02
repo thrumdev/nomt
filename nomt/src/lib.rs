@@ -881,10 +881,7 @@ impl FinishedSession {
 
     // Check that the changeset is still valid, then install this session's root and clear the
     // last-commit marker.
-    fn validate_and_update_shared<T: HashAlgorithm>(
-        &self,
-        nomt: &Nomt<T>,
-    ) -> Result<(), anyhow::Error> {
+    fn validate_and_update_shared<T: HashAlgorithm>(&self, nomt: &Nomt<T>) -> anyhow::Result<()> {
         let mut shared = nomt.shared.lock();
         if shared.root != self.prev_root {
             anyhow::bail!(
@@ -961,10 +958,7 @@ impl Overlay {
 
     // Check that the changeset is still valid, then install this overlay's root and record the
     // commit marker.
-    fn validate_and_update_shared<T: HashAlgorithm>(
-        &self,
-        nomt: &Nomt<T>,
-    ) -> anyhow::Result<()> {
+    fn validate_and_update_shared<T: HashAlgorithm>(&self, nomt: &Nomt<T>) -> anyhow::Result<()> {
         let mut shared = nomt.shared.lock();
         if !self.parent_matches_marker(shared.last_commit_marker.as_ref()) {
             anyhow::bail!("Overlay parent not committed");
