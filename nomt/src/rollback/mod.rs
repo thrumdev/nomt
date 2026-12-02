@@ -153,18 +153,17 @@ impl Rollback {
         }
     }
 
-    /// Saves the delta into the log.
-    ///
-    /// This function accepts the final list of operations that should be performed sorted by the
-    /// key paths in ascending order.
-    pub fn commit(&self, delta: Delta) -> anyhow::Result<()> {
-        let delta_bytes = delta.encode();
+    /// Saves the deltas into the log, oldest first. Each delta stays a separate rollback step.
+    pub fn commit(&self, deltas: Vec<Delta>) -> anyhow::Result<()> {
+        let encoded: Vec<_> = deltas.iter().map(Delta::encode).collect();
 
         let mut in_memory = self.shared.in_memory.lock();
         let mut seglog = self.shared.seglog.lock();
 
-        let record_id = seglog.append(&delta_bytes)?;
-        in_memory.push_recent(record_id, delta);
+        let record_ids = seglog.append_batch(encoded.iter().map(Vec::as_slice))?;
+        for (record_id, delta) in record_ids.into_iter().zip(deltas) {
+            in_memory.push_recent(record_id, delta);
+        }
         Ok(())
     }
 
