@@ -429,24 +429,15 @@ impl Test {
     }
 }
 
+#[allow(unused)]
 pub fn read_balance(t: &mut Test, id: u64) -> Option<u64> {
     t.read_id(id)
         .map(|v| u64::from_le_bytes(v[..].try_into().unwrap()))
 }
 
+#[allow(unused)]
 pub fn set_balance(t: &mut Test, id: u64, balance: u64) {
     t.write_id(id, Some(balance.to_le_bytes().to_vec()));
-}
-
-#[allow(unused)]
-pub fn transfer(t: &mut Test, from: u64, to: u64, amount: u64) {
-    let from_balance = read_balance(t, from).unwrap_or(0);
-    let to_balance = read_balance(t, to).unwrap_or(0);
-    if from_balance < amount {
-        return;
-    }
-    set_balance(t, from, from_balance - amount);
-    set_balance(t, to, to_balance + amount);
 }
 
 #[allow(unused)]

@@ -163,7 +163,7 @@ pub struct Workload {
     /// Number of successful commits.
     ///
     /// Used to evaluate the average commit time.
-    n_successfull_commit: u64,
+    n_successful_commit: u64,
     /// If `Some` there is rollback waiting to be applied,
     /// possibly alongside the delay after which the rollback process should panic.
     scheduled_rollback: Option<(ScheduledRollback, Option<Duration>)>,
@@ -270,7 +270,7 @@ impl Workload {
             rr: None,
             workload_id,
             tot_commit_time: Duration::ZERO,
-            n_successfull_commit: 0,
+            n_successful_commit: 0,
             scheduled_rollback: None,
             enabled_enospc: false,
             enabled_latency: false,
@@ -298,7 +298,7 @@ impl Workload {
             self.collect_and_display_backtrace().await;
         }
 
-        // Irregardless of the result or if the workload was cancelled, we need to release the
+        // Regardless of the result or if the workload was cancelled, we need to release the
         // resources.
         self.teardown().await;
         self.resources.free(self.workload_id);
@@ -459,7 +459,7 @@ impl Workload {
             self.ensure_outcome_validity(&outcome).await?;
 
             if matches!(outcome, crate::message::Outcome::Success) {
-                self.n_successfull_commit += 1;
+                self.n_successful_commit += 1;
                 self.tot_commit_time += elapsed;
             }
 
@@ -491,7 +491,7 @@ impl Workload {
         let mut crash_delay_millis = self
             .tot_commit_time
             .as_millis()
-            .checked_div(self.n_successfull_commit as u128)
+            .checked_div(self.n_successful_commit as u128)
             .unwrap_or(300) as u64;
         // Crash a little bit earlier than the average commit time to increase the
         // possibilities of crashing during sync.
@@ -606,7 +606,7 @@ impl Workload {
         if should_crash.is_some() {
             let ToSupervisor::Ack = rollback_outcome else {
                 return Err(anyhow::anyhow!(
-                    "RollbackCommit crash did not execute successfully"
+                    "Rollback crash did not execute successfully"
                 ));
             };
 
@@ -633,9 +633,7 @@ impl Workload {
             }
         } else {
             let ToSupervisor::RollbackResponse { outcome } = rollback_outcome else {
-                return Err(anyhow::anyhow!(
-                    "RollbackCommit did not execute successfully"
-                ));
+                return Err(anyhow::anyhow!("Rollback did not execute successfully"));
             };
 
             let was_enospc_enabled = self.enabled_enospc;
@@ -649,7 +647,7 @@ impl Workload {
             } else if agent_sync_seqn == last_sync_seqn {
                 if !was_enospc_enabled {
                     return Err(anyhow::anyhow!(
-                        "Rollback was expexted to succeed. Unexpected sync_seqn",
+                        "Rollback was expected to succeed. Unexpected sync_seqn",
                     ));
                 }
                 // The rollback successfully crashed.
