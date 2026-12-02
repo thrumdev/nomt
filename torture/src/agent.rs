@@ -411,7 +411,7 @@ impl Agent {
             || {
                 let session = nomt.begin_session(SessionParams::default());
                 read_concurrently(&session, &reads, read_concurrency);
-                session.finish(actuals)?.commit(&nomt)
+                session.finish(actuals)?.commit(nomt)
             },
             "Panic in commit",
         );
@@ -534,7 +534,7 @@ where
     F: FnOnce() -> anyhow::Result<R> + Send,
 {
     tokio::task::block_in_place(|| {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| task()))
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(task))
             .unwrap_or_else(|e| panic_to_err(panic_context, e))
     })
 }
@@ -560,6 +560,7 @@ fn is_enospc(err: &anyhow::Error) -> bool {
 }
 
 /// Abstraction over the stream of messages from the supervisor.
+#[allow(clippy::type_complexity)]
 struct Stream {
     rd_stream: SymmetricallyFramed<
         FramedRead<BufReader<OwnedReadHalf>, LengthDelimitedCodec>,

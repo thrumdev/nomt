@@ -39,7 +39,7 @@ fn fd_of(path: &Path) -> i32 {
     let target = std::fs::canonicalize(path).unwrap();
     for entry in std::fs::read_dir("/proc/self/fd").unwrap() {
         let entry = entry.unwrap();
-        if std::fs::read_link(entry.path()).map_or(false, |l| l == target) {
+        if std::fs::read_link(entry.path()).is_ok_and(|l| l == target) {
             return entry.file_name().to_str().unwrap().parse().unwrap();
         }
     }

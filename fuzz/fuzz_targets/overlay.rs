@@ -236,13 +236,13 @@ fn commit_overlay(u: &mut Unstructured, state: &mut State) -> Result<()> {
     let slot = &mut state.slots[i];
     let parent_ok = slot
         .parent
-        .map_or(true, |p| state.last_committed_overlay == Some(p));
+        .is_none_or(|p| state.last_committed_overlay == Some(p));
     let db_root = state.db.root().into_inner();
     let expect_ok = parent_ok
         && slot.prev_root == db_root
         && slot
             .db_root_version
-            .map_or(true, |version| version == state.root_version);
+            .is_none_or(|version| version == state.root_version);
 
     // A commit attempt consumes the overlay, whether or not it succeeds.
     let overlay = slot.overlay.take().unwrap();
