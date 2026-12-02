@@ -64,23 +64,27 @@ fn panicked_commit_survives_a_later_commit_attempt() {
         let nomt = open(&thread_path, Some(PanicOnSyncMode::PostMeta));
         let (root1, panicked1) = commit_catching(&nomt, &[(0x00, 1), (0x80, 2)]);
         let poisoned_after_first = nomt.is_poisoned();
-        let (_, panicked2) = commit_catching(&nomt, &[(0x40, 3)]);
+        // A poisoned instance refuses the session, so the attempt ends before the store.
+        let refused2 = nomt
+            .begin_session(SessionParams::default())
+            .finish(vec![(key(0x40), KeyReadWrite::Write(Some(vec![3])))])
+            .is_err();
         let poisoned_after_second = nomt.is_poisoned();
         drop(nomt);
         let _ = tx.send((
             root1,
             panicked1,
             poisoned_after_first,
-            panicked2,
+            refused2,
             poisoned_after_second,
         ));
     });
-    let (root1, panicked1, poisoned_after_first, panicked2, poisoned_after_second) = rx
+    let (root1, panicked1, poisoned_after_first, refused2, poisoned_after_second) = rx
         .recv_timeout(Duration::from_secs(120))
         .expect("commit after a panicked commit hung");
     assert!(panicked1);
     eprintln!(
-        "poisoned after first panic: {poisoned_after_first}; second commit panicked: {panicked2}; poisoned after second: {poisoned_after_second}"
+        "poisoned after first panic: {poisoned_after_first}; second commit refused: {refused2}; poisoned after second: {poisoned_after_second}"
     );
 
     let nomt = open(&path, None);

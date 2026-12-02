@@ -288,7 +288,8 @@ impl<T: HashAlgorithm> Nomt<T> {
 
     /// Returns the value stored under the given key.
     ///
-    /// Returns `None` if the value is not stored under the given key. Fails only if I/O fails.
+    /// Returns `None` if the value is not stored under the given key. Fails if I/O fails or the
+    /// database is poisoned.
     ///
     /// This is used for testing for now.
     #[doc(hidden)]
@@ -298,6 +299,9 @@ impl<T: HashAlgorithm> Nomt<T> {
         } else {
             self.access_lock.read()
         };
+        if self.store.is_poisoned() {
+            anyhow::bail!(POISONED);
+        }
         self.store.load_value(path)
     }
 
@@ -311,8 +315,9 @@ impl<T: HashAlgorithm> Nomt<T> {
     ///
     /// A database becomes poisoned when an error occurred during a commit operation.
     ///
-    /// From this point on, the database is in an inconsistent state and should be considered
-    /// read-only. Any further modifying operations will return an error.
+    /// From this point on, this instance holds parts of the failed commit in memory, and they
+    /// need not match each other or the disk. [`Nomt::read`], every read, proof and
+    /// [`Session::finish`] of a session, and every commit return an error.
     ///
     /// In order to recover from a poisoned database, the application should discard this instance
     /// and create a new one.
@@ -598,6 +603,9 @@ pub struct Session<T> {
     _marker: std::marker::PhantomData<T>,
 }
 
+/// The error of reads and sessions on a poisoned database. See [`Nomt::is_poisoned`].
+const POISONED: &str = "the database is poisoned by a failed commit, discard this instance";
+
 impl<T> Session<T> {
     /// Signal to the backend to warm up the merkle paths and b-tree pages for a key, so they are
     /// ready by the time you commit the session.
@@ -611,13 +619,20 @@ impl<T> Session<T> {
     /// session to maximize throughput.
     /// There is no correctness issue with doing too many warm-ups, but there is a cost for I/O.
     pub fn warm_up(&self, path: KeyPath) {
+        if self.store.is_poisoned() {
+            return;
+        }
         self.merkle_updater.warm_up(path);
     }
 
     /// Synchronously read the value stored under the given key.
     ///
-    /// Returns `None` if the value is not stored under the given key. Fails only if I/O fails.
+    /// Returns `None` if the value is not stored under the given key. Fails if I/O fails or the
+    /// database is poisoned.
     pub fn read(&self, path: KeyPath) -> anyhow::Result<Option<Value>> {
+        if self.store.is_poisoned() {
+            anyhow::bail!(POISONED);
+        }
         let _maybe_guard = self.metrics.record(Metric::ValueFetchTime);
         if let Some(value_change) = self.overlay.value(&path) {
             return Ok(value_change.as_option().map(|v| v.to_vec()));
@@ -666,8 +681,12 @@ impl<T: HashAlgorithm> Session<T> {
     /// This will block until the proof is fetched from the database.
     /// Note that this may require multiple round trips to the database to complete.
     ///
-    /// Fails only if I/O fails. Proves either the existence or non-existence of the key.
+    /// Fails if I/O fails or the database is poisoned. Proves either the existence or
+    /// non-existence of the key.
     pub fn prove(&self, path: KeyPath) -> anyhow::Result<PathProof> {
+        if self.store.is_poisoned() {
+            anyhow::bail!(POISONED);
+        }
         Ok(self.merkle_updater.prove::<T>(path)?)
     }
 
@@ -675,10 +694,15 @@ impl<T: HashAlgorithm> Session<T> {
     /// considered within the finished session.
     ///
     /// This function blocks until the merkle root and changeset are computed.
+    ///
+    /// Fails if I/O fails or the database is poisoned.
     pub fn finish(
         mut self,
         actuals: Vec<(KeyPath, KeyReadWrite)>,
     ) -> anyhow::Result<FinishedSession> {
+        if self.store.is_poisoned() {
+            anyhow::bail!(POISONED);
+        }
         if cfg!(debug_assertions) {
             // Check that the actuals are sorted by key path.
             for i in 1..actuals.len() {
