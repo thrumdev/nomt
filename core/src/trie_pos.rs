@@ -323,7 +323,7 @@ impl TriePosition {
     /// This is essentially the depth of a hypothetical internal node which both positions would
     /// descend from.
     pub fn shared_depth(&self, other: &Self) -> usize {
-        crate::update::shared_bits(self.path(), other.path())
+        crate::proof::shared_bits(self.path(), other.path())
     }
 
     /// Whether the sub-trie indicated by this position would contain

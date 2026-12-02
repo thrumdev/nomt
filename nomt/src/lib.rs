@@ -835,28 +835,7 @@ impl FinishedSession {
     /// committed.
     pub fn commit<T: HashAlgorithm>(self, nomt: &Nomt<T>) -> Result<(), anyhow::Error> {
         let _write_guard = self.take_global_guard.then(|| nomt.access_lock.write());
-
-        {
-            let mut shared = nomt.shared.lock();
-            if shared.root != self.prev_root {
-                anyhow::bail!(
-                    "Changeset no longer valid (expected previous root {:?}, got {:?})",
-                    self.prev_root,
-                    shared.root
-                );
-            }
-            if !self
-                .parent_overlay
-                .is_base_current(shared.root_version, shared.last_commit_marker.as_ref())
-            {
-                anyhow::bail!(
-                    "Changeset no longer valid (the database left root {:?} and returned to it)",
-                    self.prev_root,
-                );
-            }
-            shared.set_root(Root(self.merkle_output.root));
-            shared.last_commit_marker = None;
-        }
+        self.validate_and_update_shared(nomt)?;
 
         nomt.store.commit(
             self.value_transaction.into_iter(),
@@ -886,28 +865,7 @@ impl FinishedSession {
         if write_guard.is_none() {
             return Ok(Some(self));
         }
-
-        {
-            let mut shared = nomt.shared.lock();
-            if shared.root != self.prev_root {
-                anyhow::bail!(
-                    "Changeset no longer valid (expected previous root {:?}, got {:?})",
-                    self.prev_root,
-                    shared.root
-                );
-            }
-            if !self
-                .parent_overlay
-                .is_base_current(shared.root_version, shared.last_commit_marker.as_ref())
-            {
-                anyhow::bail!(
-                    "Changeset no longer valid (the database left root {:?} and returned to it)",
-                    self.prev_root,
-                );
-            }
-            shared.set_root(Root(self.merkle_output.root));
-            shared.last_commit_marker = None;
-        }
+        self.validate_and_update_shared(nomt)?;
 
         nomt.store.commit(
             self.value_transaction.into_iter(),
@@ -919,6 +877,34 @@ impl FinishedSession {
         )?;
 
         Ok(None)
+    }
+
+    // Check that the changeset is still valid, then install this session's root and clear the
+    // last-commit marker.
+    fn validate_and_update_shared<T: HashAlgorithm>(
+        &self,
+        nomt: &Nomt<T>,
+    ) -> Result<(), anyhow::Error> {
+        let mut shared = nomt.shared.lock();
+        if shared.root != self.prev_root {
+            anyhow::bail!(
+                "Changeset no longer valid (expected previous root {:?}, got {:?})",
+                self.prev_root,
+                shared.root
+            );
+        }
+        if !self
+            .parent_overlay
+            .is_base_current(shared.root_version, shared.last_commit_marker.as_ref())
+        {
+            anyhow::bail!(
+                "Changeset no longer valid (the database left root {:?} and returned to it)",
+                self.prev_root,
+            );
+        }
+        shared.set_root(Root(self.merkle_output.root));
+        shared.last_commit_marker = None;
+        Ok(())
     }
 }
 
@@ -932,28 +918,7 @@ impl Overlay {
     /// rollback.
     pub fn commit<T: HashAlgorithm>(self, nomt: &Nomt<T>) -> anyhow::Result<()> {
         let _write_guard = nomt.access_lock.write();
-
-        {
-            let mut shared = nomt.shared.lock();
-            if !self.parent_matches_marker(shared.last_commit_marker.as_ref()) {
-                anyhow::bail!("Overlay parent not committed");
-            }
-            if shared.root != self.prev_root() {
-                anyhow::bail!(
-                    "Changeset no longer valid (expected previous root {:?}, got {:?})",
-                    self.prev_root(),
-                    shared.root
-                );
-            }
-            if !self.is_base_current(shared.root_version) {
-                anyhow::bail!(
-                    "Changeset no longer valid (the database left root {:?} and returned to it)",
-                    self.prev_root(),
-                );
-            }
-            shared.set_root(self.root());
-            shared.last_commit_marker = Some(self.mark_committed());
-        }
+        self.validate_and_update_shared(nomt)?;
 
         let (page_changes, values, rollback_delta) = self.into_committed_changes();
 
@@ -980,28 +945,7 @@ impl Overlay {
         if write_guard.is_none() {
             return Ok(Some(self));
         }
-
-        {
-            let mut shared = nomt.shared.lock();
-            if !self.parent_matches_marker(shared.last_commit_marker.as_ref()) {
-                anyhow::bail!("Overlay parent not committed");
-            }
-            if shared.root != self.prev_root() {
-                anyhow::bail!(
-                    "Changeset no longer valid (expected previous root {:?}, got {:?})",
-                    self.prev_root(),
-                    shared.root
-                );
-            }
-            if !self.is_base_current(shared.root_version) {
-                anyhow::bail!(
-                    "Changeset no longer valid (the database left root {:?} and returned to it)",
-                    self.prev_root(),
-                );
-            }
-            shared.set_root(self.root());
-            shared.last_commit_marker = Some(self.mark_committed());
-        }
+        self.validate_and_update_shared(nomt)?;
 
         let (page_changes, values, rollback_delta) = self.into_committed_changes();
 
@@ -1013,6 +957,34 @@ impl Overlay {
         )?;
 
         Ok(None)
+    }
+
+    // Check that the changeset is still valid, then install this overlay's root and record the
+    // commit marker.
+    fn validate_and_update_shared<T: HashAlgorithm>(
+        &self,
+        nomt: &Nomt<T>,
+    ) -> anyhow::Result<()> {
+        let mut shared = nomt.shared.lock();
+        if !self.parent_matches_marker(shared.last_commit_marker.as_ref()) {
+            anyhow::bail!("Overlay parent not committed");
+        }
+        if shared.root != self.prev_root() {
+            anyhow::bail!(
+                "Changeset no longer valid (expected previous root {:?}, got {:?})",
+                self.prev_root(),
+                shared.root
+            );
+        }
+        if !self.is_base_current(shared.root_version) {
+            anyhow::bail!(
+                "Changeset no longer valid (the database left root {:?} and returned to it)",
+                self.prev_root(),
+            );
+        }
+        shared.set_root(self.root());
+        shared.last_commit_marker = Some(self.mark_committed());
+        Ok(())
     }
 }
 

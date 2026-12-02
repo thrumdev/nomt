@@ -76,22 +76,7 @@ fn test_root_match_with_inputs(
         t.commit();
     }
     let prev_root = t.root();
-    for (key_path, operation) in accesses {
-        match operation {
-            KeyReadWrite::Read(y) => {
-                let x = t.read(*key_path);
-                assert_eq!(&x, y);
-            }
-            KeyReadWrite::Write(v) => {
-                t.write(*key_path, v.clone());
-            }
-            KeyReadWrite::ReadThenWrite(r, v) => {
-                let x = t.read(*key_path);
-                assert_eq!(&x, r);
-                t.write(*key_path, v.clone());
-            }
-        }
-    }
+    apply_accesses(&mut t, accesses);
 
     let (prover_root, witness) = t.commit();
     let nomt::Witness {

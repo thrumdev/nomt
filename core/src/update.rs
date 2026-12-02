@@ -8,11 +8,6 @@ use bitvec::prelude::*;
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 
-// TODO: feels extremely out of place.
-pub(crate) fn shared_bits(a: &BitSlice<u8, Msb0>, b: &BitSlice<u8, Msb0>) -> usize {
-    a.iter().zip(b.iter()).take_while(|(a, b)| a == b).count()
-}
-
 /// Creates an iterator of all provided operations, with the leaf value spliced in if its key
 /// does not appear in the original ops list. Then filters out all `None`s.
 pub fn leaf_ops_spliced(

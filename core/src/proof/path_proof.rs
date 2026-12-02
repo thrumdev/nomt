@@ -375,7 +375,6 @@ pub fn verify_update<H: NodeHasher>(
     Ok(pending_siblings.pop().map(|n| n.0).unwrap())
 }
 
-// TODO: dedup, this appears in `update` as well.
-pub fn shared_bits(a: &BitSlice<u8, Msb0>, b: &BitSlice<u8, Msb0>) -> usize {
+pub(crate) fn shared_bits(a: &BitSlice<u8, Msb0>, b: &BitSlice<u8, Msb0>) -> usize {
     a.iter().zip(b.iter()).take_while(|(a, b)| a == b).count()
 }

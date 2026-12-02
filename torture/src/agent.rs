@@ -51,119 +51,93 @@ pub async fn run(input: UnixStream) -> Result<()> {
                 reads,
                 read_concurrency,
                 changeset,
-                should_crash: Some(crash_delay),
-            }) => {
-                // Ack first.
-                stream
-                    .send(Envelope {
-                        reqno,
-                        message: ToSupervisor::Ack,
-                    })
-                    .await?;
-
-                let task = async move {
+                should_crash,
+            }) => match should_crash {
+                Some(crash_delay) => {
+                    let task = async move {
+                        let start = std::time::Instant::now();
+                        let _ = agent.commit(reads, read_concurrency, changeset).await;
+                        tracing::info!("commit took {}ms", start.elapsed().as_millis());
+                    };
+                    ack_and_crash(&mut stream, reqno, task, crash_delay, "commit").await?;
+                    unreachable!()
+                }
+                None => {
                     let start = std::time::Instant::now();
-                    let _ = agent.commit(reads, read_concurrency, changeset).await;
+                    let outcome = agent.commit(reads, read_concurrency, changeset).await;
                     let elapsed = start.elapsed();
                     tracing::info!("commit took {}ms", elapsed.as_millis());
-                };
-
-                crash_task(task, crash_delay, "commit").await;
-                unreachable!();
-            }
-            ToAgent::Commit(CommitPayload {
-                reads,
-                read_concurrency,
-                changeset,
-                should_crash: None,
-            }) => {
-                let start = std::time::Instant::now();
-                let outcome = agent.commit(reads, read_concurrency, changeset).await;
-                let elapsed = start.elapsed();
-                tracing::info!("commit took {}ms", elapsed.as_millis());
-                stream
-                    .send(Envelope {
-                        reqno,
-                        message: ToSupervisor::CommitResponse { elapsed, outcome },
-                    })
-                    .await?;
-            }
+                    stream
+                        .send(Envelope {
+                            reqno,
+                            message: ToSupervisor::CommitResponse { elapsed, outcome },
+                        })
+                        .await?;
+                }
+            },
             ToAgent::Rollback(RollbackPayload {
                 n_commits,
-                should_crash: Some(crash_delay),
-            }) => {
-                // Ack first.
-                stream
-                    .send(Envelope {
-                        reqno,
-                        message: ToSupervisor::Ack,
-                    })
-                    .await?;
-
-                let task = async move {
+                should_crash,
+            }) => match should_crash {
+                Some(crash_delay) => {
+                    let task = async move {
+                        let start = std::time::Instant::now();
+                        let _ = agent.rollback(n_commits).await;
+                        tracing::info!("rollback took {}ms", start.elapsed().as_millis());
+                    };
+                    ack_and_crash(&mut stream, reqno, task, crash_delay, "rollback").await?;
+                    unreachable!()
+                }
+                None => {
                     let start = std::time::Instant::now();
-                    let _ = agent.rollback(n_commits).await;
-                    tracing::info!("rollback took {:?}", start.elapsed());
-                };
-
-                crash_task(task, crash_delay, "rollback").await;
-                unreachable!();
-            }
-            ToAgent::Rollback(RollbackPayload {
-                n_commits,
-                should_crash: None,
-            }) => {
-                let start = std::time::Instant::now();
-                let outcome = agent.rollback(n_commits).await;
-                tracing::info!("rollback took {}ms", start.elapsed().as_millis());
-                stream
-                    .send(Envelope {
-                        reqno,
-                        message: ToSupervisor::RollbackResponse { outcome },
-                    })
-                    .await?;
-            }
+                    let outcome = agent.rollback(n_commits).await;
+                    tracing::info!("rollback took {}ms", start.elapsed().as_millis());
+                    stream
+                        .send(Envelope {
+                            reqno,
+                            message: ToSupervisor::RollbackResponse { outcome },
+                        })
+                        .await?;
+                }
+            },
             ToAgent::GrowHashtable(GrowHashtablePayload {
                 hashtable_buckets,
                 preallocate_ht,
-                should_crash: Some(crash_delay),
-            }) => {
-                stream
-                    .send(Envelope {
+                should_crash,
+            }) => match should_crash {
+                Some(crash_delay) => {
+                    let workdir = workdir.clone();
+                    let task = async move {
+                        let start = std::time::Instant::now();
+                        let _ = agent
+                            .grow_hashtable(&workdir, hashtable_buckets, preallocate_ht)
+                            .await;
+                        tracing::info!("hash table grow took {}ms", start.elapsed().as_millis());
+                    };
+                    ack_and_crash(
+                        &mut stream,
                         reqno,
-                        message: ToSupervisor::Ack,
-                    })
+                        task,
+                        crash_delay,
+                        "hash table grow",
+                    )
                     .await?;
-
-                let workdir = workdir.clone();
-                let task = async move {
+                    unreachable!()
+                }
+                None => {
                     let start = std::time::Instant::now();
-                    let _ = agent
+                    let outcome = agent
                         .grow_hashtable(&workdir, hashtable_buckets, preallocate_ht)
                         .await;
-                    tracing::info!("hash table grow took {:?}", start.elapsed());
-                };
-
-                crash_task(task, crash_delay, "hash table grow").await;
-                unreachable!();
-            }
-            ToAgent::GrowHashtable(GrowHashtablePayload {
-                hashtable_buckets,
-                preallocate_ht,
-                should_crash: None,
-            }) => {
-                let start = std::time::Instant::now();
-                let outcome = agent
-                    .grow_hashtable(&workdir, hashtable_buckets, preallocate_ht)
-                    .await;
-                tracing::info!("hash table grow took {}ms", start.elapsed().as_millis());
-                stream
-                    .send(Envelope {
-                        reqno,
-                        message: ToSupervisor::GrowHashtableResponse { outcome },
-                    })
-                    .await?;
-            }
+                    tracing::info!("hash table grow took {}ms", start.elapsed().as_millis());
+                    stream
+                        .send(Envelope {
+                            reqno,
+                            message: ToSupervisor::GrowHashtableResponse { outcome },
+                        })
+                        .await?;
+                }
+            },
             ToAgent::Query(key) => {
                 let value = agent.query(key)?;
                 stream
@@ -248,6 +222,26 @@ fn disable_core_dumps() {
 }
 
 /// Execute the provided `task` and make it crash after the specified `crash_delay`.
+/// Sends an [`ToSupervisor::Ack`] for `reqno`, then runs `task` under a crash deadline.
+///
+/// Never returns normally: either the deadline or the task aborts the process.
+async fn ack_and_crash(
+    stream: &mut Stream,
+    reqno: u64,
+    task: impl Future<Output = ()> + Send + 'static,
+    crash_delay: Duration,
+    op: &'static str,
+) -> anyhow::Result<()> {
+    stream
+        .send(Envelope {
+            reqno,
+            message: ToSupervisor::Ack,
+        })
+        .await?;
+    crash_task(task, crash_delay, op).await;
+    unreachable!();
+}
+
 async fn crash_task(
     task: impl Future<Output = ()> + Send + 'static,
     crash_delay: Duration,
