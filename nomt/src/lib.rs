@@ -79,11 +79,17 @@ struct Shared {
 }
 
 impl Shared {
-    fn set_root(&mut self, root: Root) {
+    /// Record a commit that the store has completed.
+    ///
+    /// The root moves only now, so that `Nomt::root` never names a commit that failed. Nothing
+    /// can interleave between the checks a commit makes on this state and this call: the commit
+    /// holds the access lock exclusively.
+    fn committed(&mut self, root: Root, marker: Option<OverlayMarker>) {
         if self.root != root {
             self.root_version += 1;
         }
         self.root = root;
+        self.last_commit_marker = marker;
     }
 }
 
@@ -237,15 +243,7 @@ impl<T: HashAlgorithm> Nomt<T> {
     ///
     /// It is recommended to check io_uring permissions before calling this function by calling
     /// [`check_iou_permissions`]
-    pub fn open(mut o: Options) -> anyhow::Result<Self> {
-        if o.commit_concurrency == 0 {
-            anyhow::bail!("commit concurrency must be greater than zero".to_string());
-        }
-
-        if o.commit_concurrency > MAX_COMMIT_CONCURRENCY {
-            o.commit_concurrency = MAX_COMMIT_CONCURRENCY;
-        }
-
+    pub fn open(o: Options) -> anyhow::Result<Self> {
         let metrics = Metrics::new(o.metrics);
 
         let page_pool = PagePool::new();
@@ -260,7 +258,7 @@ impl<T: HashAlgorithm> Nomt<T> {
         }
 
         Ok(Self {
-            merkle_update_pool: UpdatePool::new(o.commit_concurrency, o.warm_up),
+            merkle_update_pool: UpdatePool::new(o.commit_concurrency.get(), o.warm_up),
             actuals_concurrency: o.actuals_concurrency,
             page_cache,
             page_pool,
@@ -353,9 +351,11 @@ impl<T: HashAlgorithm> Nomt<T> {
             None
         };
 
-        let (db_root, root_version) = {
+        let (db_root, root_version, stale_base) = {
             let shared = self.shared.lock();
-            (shared.root, shared.root_version)
+            let on_database = live_overlay
+                .is_chain_on_database(shared.root_version, shared.last_commit_marker.as_ref());
+            (shared.root, shared.root_version, !on_database)
         };
         live_overlay.set_base_version(root_version);
         let prev_root = live_overlay
@@ -378,6 +378,7 @@ impl<T: HashAlgorithm> Nomt<T> {
             witness_mode: params.witness,
             access_guard,
             prev_root: Root(prev_root),
+            stale_base,
             _marker: std::marker::PhantomData,
         }
     }
@@ -501,6 +502,12 @@ impl SessionParams {
     ///
     /// An error is returned if the final overlay's parent has not yet been committed. The complete
     /// set of all uncommitted ancestors must be provided.
+    ///
+    /// The overlays describe changes on top of one state of the database: the state the oldest
+    /// of them was built on. Whether the database is still in that state is only known when the
+    /// session begins. If it is not, because something else was committed or rolled back in
+    /// between, the overlays are stale: every read, proof and [`Session::finish`] of the session
+    /// returns an error.
     pub fn overlay<'a>(
         mut self,
         ancestors: impl IntoIterator<Item = &'a Overlay>,
@@ -595,8 +602,14 @@ pub struct Session<T> {
     // so this is dropped after all read transactions are taken, even when the session is dropped.
     access_guard: Option<SessionAccessGuard>,
     prev_root: Root,
+    /// The database had left the state the session's overlays were built on when the session
+    /// began. See [`SessionParams::overlay`].
+    stale_base: bool,
     _marker: std::marker::PhantomData<T>,
 }
+
+const STALE_BASE: &str =
+    "the database is no longer in the state this session's overlays were built on";
 
 impl<T> Session<T> {
     /// Signal to the backend to warm up the merkle paths and b-tree pages for a key, so they are
@@ -611,13 +624,20 @@ impl<T> Session<T> {
     /// session to maximize throughput.
     /// There is no correctness issue with doing too many warm-ups, but there is a cost for I/O.
     pub fn warm_up(&self, path: KeyPath) {
+        if self.stale_base {
+            return;
+        }
         self.merkle_updater.warm_up(path);
     }
 
     /// Synchronously read the value stored under the given key.
     ///
-    /// Returns `None` if the value is not stored under the given key. Fails only if I/O fails.
+    /// Returns `None` if the value is not stored under the given key. Fails if I/O fails, or if
+    /// the session's overlays are stale (see [`SessionParams::overlay`]).
     pub fn read(&self, path: KeyPath) -> anyhow::Result<Option<Value>> {
+        if self.stale_base {
+            anyhow::bail!(STALE_BASE);
+        }
         let _maybe_guard = self.metrics.record(Metric::ValueFetchTime);
         if let Some(value_change) = self.overlay.value(&path) {
             return Ok(value_change.as_option().map(|v| v.to_vec()));
@@ -666,8 +686,12 @@ impl<T: HashAlgorithm> Session<T> {
     /// This will block until the proof is fetched from the database.
     /// Note that this may require multiple round trips to the database to complete.
     ///
-    /// Fails only if I/O fails. Proves either the existence or non-existence of the key.
+    /// Fails if I/O fails, or if the session's overlays are stale (see
+    /// [`SessionParams::overlay`]). Proves either the existence or non-existence of the key.
     pub fn prove(&self, path: KeyPath) -> anyhow::Result<PathProof> {
+        if self.stale_base {
+            anyhow::bail!(STALE_BASE);
+        }
         Ok(self.merkle_updater.prove::<T>(path)?)
     }
 
@@ -675,19 +699,24 @@ impl<T: HashAlgorithm> Session<T> {
     /// considered within the finished session.
     ///
     /// This function blocks until the merkle root and changeset are computed.
+    ///
+    /// Fails if I/O fails, if the actuals are not sorted by key path or hold a key twice, or if
+    /// the session's overlays are stale (see [`SessionParams::overlay`]).
     pub fn finish(
         mut self,
         actuals: Vec<(KeyPath, KeyReadWrite)>,
     ) -> anyhow::Result<FinishedSession> {
-        if cfg!(debug_assertions) {
-            // Check that the actuals are sorted by key path.
-            for i in 1..actuals.len() {
-                assert!(
-                    actuals[i].0 > actuals[i - 1].0,
-                    "actuals are not sorted at index {}",
-                    i
-                );
-            }
+        if self.stale_base {
+            anyhow::bail!(STALE_BASE);
+        }
+        // The merkle update and the value store both take the actuals as sorted and without
+        // duplicates. Given anything else they do not fail: they commit a root that is not the
+        // root of the stored values.
+        if let Some(i) = (1..actuals.len()).find(|&i| actuals[i].0 <= actuals[i - 1].0) {
+            anyhow::bail!(
+                "actuals are not sorted by key path, or hold a key twice, at index {}",
+                i
+            );
         }
         let merkle_update_handle = self.merkle_updater.update_and_prove::<T>(
             compact_actuals::<T>(&actuals, self.actuals_concurrency),
@@ -835,37 +864,7 @@ impl FinishedSession {
     /// committed.
     pub fn commit<T: HashAlgorithm>(self, nomt: &Nomt<T>) -> Result<(), anyhow::Error> {
         let _write_guard = self.take_global_guard.then(|| nomt.access_lock.write());
-
-        {
-            let mut shared = nomt.shared.lock();
-            if shared.root != self.prev_root {
-                anyhow::bail!(
-                    "Changeset no longer valid (expected previous root {:?}, got {:?})",
-                    self.prev_root,
-                    shared.root
-                );
-            }
-            if !self
-                .parent_overlay
-                .is_base_current(shared.root_version, shared.last_commit_marker.as_ref())
-            {
-                anyhow::bail!(
-                    "Changeset no longer valid (the database left root {:?} and returned to it)",
-                    self.prev_root,
-                );
-            }
-            shared.set_root(Root(self.merkle_output.root));
-            shared.last_commit_marker = None;
-        }
-
-        nomt.store.commit(
-            self.value_transaction.into_iter(),
-            nomt.page_cache.clone(),
-            self.merkle_output
-                .updated_pages
-                .into_frozen_iter(/* into_overlay */ false),
-            self.rollback_delta,
-        )
+        self.commit_locked(nomt)
     }
 
     /// Commit this session to disk directly without blocking.
@@ -886,9 +885,14 @@ impl FinishedSession {
         if write_guard.is_none() {
             return Ok(Some(self));
         }
+        self.commit_locked(nomt)?;
+        Ok(None)
+    }
 
+    /// Commit while the access lock is held exclusively.
+    fn commit_locked<T: HashAlgorithm>(self, nomt: &Nomt<T>) -> anyhow::Result<()> {
         {
-            let mut shared = nomt.shared.lock();
+            let shared = nomt.shared.lock();
             if shared.root != self.prev_root {
                 anyhow::bail!(
                     "Changeset no longer valid (expected previous root {:?}, got {:?})",
@@ -905,10 +909,9 @@ impl FinishedSession {
                     self.prev_root,
                 );
             }
-            shared.set_root(Root(self.merkle_output.root));
-            shared.last_commit_marker = None;
         }
 
+        let root = Root(self.merkle_output.root);
         nomt.store.commit(
             self.value_transaction.into_iter(),
             nomt.page_cache.clone(),
@@ -917,8 +920,8 @@ impl FinishedSession {
                 .into_frozen_iter(/* into_overlay */ false),
             self.rollback_delta,
         )?;
-
-        Ok(None)
+        nomt.shared.lock().committed(root, None);
+        Ok(())
     }
 }
 
@@ -932,37 +935,7 @@ impl Overlay {
     /// rollback.
     pub fn commit<T: HashAlgorithm>(self, nomt: &Nomt<T>) -> anyhow::Result<()> {
         let _write_guard = nomt.access_lock.write();
-
-        {
-            let mut shared = nomt.shared.lock();
-            if !self.parent_matches_marker(shared.last_commit_marker.as_ref()) {
-                anyhow::bail!("Overlay parent not committed");
-            }
-            if shared.root != self.prev_root() {
-                anyhow::bail!(
-                    "Changeset no longer valid (expected previous root {:?}, got {:?})",
-                    self.prev_root(),
-                    shared.root
-                );
-            }
-            if !self.is_base_current(shared.root_version) {
-                anyhow::bail!(
-                    "Changeset no longer valid (the database left root {:?} and returned to it)",
-                    self.prev_root(),
-                );
-            }
-            shared.set_root(self.root());
-            shared.last_commit_marker = Some(self.mark_committed());
-        }
-
-        let (page_changes, values, rollback_delta) = self.into_committed_changes();
-
-        nomt.store.commit(
-            values,
-            nomt.page_cache.clone(),
-            page_changes,
-            rollback_delta,
-        )
+        self.commit_locked(nomt)
     }
 
     /// Commit the changes from this overlay to the underlying database without blocking.
@@ -980,9 +953,14 @@ impl Overlay {
         if write_guard.is_none() {
             return Ok(Some(self));
         }
+        self.commit_locked(nomt)?;
+        Ok(None)
+    }
 
+    /// Commit while the access lock is held exclusively.
+    fn commit_locked<T: HashAlgorithm>(self, nomt: &Nomt<T>) -> anyhow::Result<()> {
         {
-            let mut shared = nomt.shared.lock();
+            let shared = nomt.shared.lock();
             if !self.parent_matches_marker(shared.last_commit_marker.as_ref()) {
                 anyhow::bail!("Overlay parent not committed");
             }
@@ -999,10 +977,10 @@ impl Overlay {
                     self.prev_root(),
                 );
             }
-            shared.set_root(self.root());
-            shared.last_commit_marker = Some(self.mark_committed());
         }
 
+        let root = self.root();
+        let marker = self.mark_committed();
         let (page_changes, values, rollback_delta) = self.into_committed_changes();
 
         nomt.store.commit(
@@ -1011,8 +989,8 @@ impl Overlay {
             page_changes,
             rollback_delta,
         )?;
-
-        Ok(None)
+        nomt.shared.lock().committed(root, Some(marker));
+        Ok(())
     }
 }
 
@@ -1105,7 +1083,7 @@ pub fn check_iou_permissions() -> IoUringPermission {
 pub fn grow_hashtable(options: &Options) -> anyhow::Result<()> {
     store::grow_hashtable(
         &options.path,
-        options.bitbox_num_pages,
+        options.bitbox_num_pages.get(),
         options.preallocate_ht,
     )
 }

@@ -119,6 +119,9 @@ impl Meta {
                 self.version, VERSION
             ));
         }
+        if self.bitbox_num_pages == 0 {
+            errors.push(format!("invalid number of hashtable buckets: 0"));
+        }
         let is_rollback_start_live_nil = self.rollback_start_live == 0;
         let is_rollback_end_live_nil = self.rollback_end_live == 0;
         if is_rollback_start_live_nil ^ is_rollback_end_live_nil {
@@ -173,6 +176,12 @@ mod tests {
                 rollback_end_live: u64::arbitrary(g),
             }
         }
+    }
+
+    #[test]
+    fn zero_hashtable_buckets_is_invalid() {
+        assert!(Meta::create_new([0; 16], 1).validate().is_ok());
+        assert!(Meta::create_new([0; 16], 0).validate().is_err());
     }
 
     quickcheck! {

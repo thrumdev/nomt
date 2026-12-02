@@ -173,7 +173,7 @@ impl Store {
             meta.bbn_bump,
             bbn_fd,
             ln_fd,
-            o.commit_concurrency,
+            o.commit_concurrency.get(),
             o.leaf_cache_size,
             metrics.clone(),
         )?;
@@ -451,11 +451,11 @@ fn create(page_pool: &PagePool, o: &crate::Options) -> anyhow::Result<(File, Flo
     let flock = Flock::lock(&o.path, ".lock")?;
 
     let meta_fd = std::fs::File::create(o.path.join("meta"))?;
-    let meta = Meta::create_new(o.bitbox_seed, o.bitbox_num_pages);
+    let meta = Meta::create_new(o.bitbox_seed, o.bitbox_num_pages.get());
     Meta::write(page_pool, &meta_fd, &meta)?;
     drop(meta_fd);
 
-    bitbox::create(o.path.clone(), o.bitbox_num_pages, o.preallocate_ht)?;
+    bitbox::create(o.path.clone(), o.bitbox_num_pages.get(), o.preallocate_ht)?;
     beatree::create(&o.path)?;
 
     // As the last step, sync the directory. This makes sure that the directory is properly

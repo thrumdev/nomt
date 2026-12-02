@@ -292,8 +292,9 @@ fn make_shards(num_shards: usize, page_cache_size: usize) -> Vec<CacheShard> {
                 fixed_level_cache: HashMap::with_hasher(FxBuildHasher::default()),
                 cached: LruCache::unbounded_with_hasher(FxBuildHasher::default()),
             }),
-            // UNWRAP: both factors are non-zero
-            page_limit: NonZeroUsize::new(page_limit_per_root_child * count).unwrap(),
+            // A cache size of zero leaves each shard one page.
+            page_limit: NonZeroUsize::new(page_limit_per_root_child * count)
+                .unwrap_or(NonZeroUsize::MIN),
         })
         .collect()
 }

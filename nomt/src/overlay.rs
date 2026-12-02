@@ -84,7 +84,7 @@ impl Overlay {
     /// overlay was built on. An overlay with a parent is tied to that parent instead, see
     /// [`Self::parent_matches_marker`].
     pub(super) fn is_base_current(&self, root_version: u64) -> bool {
-        self.inner.data.parent_status.is_some() || self.inner.base_version == root_version
+        self.inner.data.parent_status.is_some() || self.inner.data.base_version == root_version
     }
 
     /// Mark the overlay as committed and return a marker.
@@ -101,8 +101,6 @@ struct OverlayInner {
     index: Index,
     data: Arc<Data>,
     seqn: u64,
-    /// See [`LiveOverlay::base_version`].
-    base_version: u64,
     // ordered by recency.
     ancestor_data: Vec<Weak<Data>>,
     rollback_delta: Option<crate::rollback::Delta>,
@@ -234,6 +232,8 @@ struct Data {
     values: HashMap<KeyPath, ValueChange>,
     status: OverlayStatus,
     parent_status: Option<OverlayStatus>,
+    /// See [`LiveOverlay::base_version`].
+    base_version: u64,
 }
 
 impl Drop for Data {
@@ -429,9 +429,9 @@ impl LiveOverlay {
                     values: value_changes,
                     status: OverlayStatus::new_live(),
                     parent_status,
+                    base_version: self.base_version,
                 }),
                 seqn: new_seqn,
-                base_version: self.base_version,
                 ancestor_data,
                 rollback_delta,
             }),
@@ -459,6 +459,28 @@ impl LiveOverlay {
         match (self.parent.as_ref(), marker) {
             (Some(parent), Some(marker)) => parent.data.status.ptr_eq(&marker.0),
             _ => false,
+        }
+    }
+
+    /// Whether the database is still in the state the chain of overlays was built on, given the
+    /// version of the database root and the marker of the overlay committed last.
+    ///
+    /// A session reads the overlays' changes on top of the database. That is the state the
+    /// overlays describe only while the database holds what the oldest of them was built on:
+    /// either the database as it was when that overlay's session began, or the parent of that
+    /// overlay, committed last.
+    pub(super) fn is_chain_on_database(
+        &self,
+        root_version: u64,
+        marker: Option<&OverlayMarker>,
+    ) -> bool {
+        let Some(parent) = self.parent.as_ref() else {
+            return true;
+        };
+        let oldest = self.ancestor_data.last().unwrap_or(&parent.data);
+        match oldest.parent_status.as_ref() {
+            None => oldest.base_version == root_version,
+            Some(parent) => marker.map_or(false, |marker| parent.ptr_eq(&marker.0)),
         }
     }
 
