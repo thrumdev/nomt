@@ -30,6 +30,8 @@ pub use wal::WalBlobBuilder;
 mod ht_file;
 mod meta_map;
 mod rehash;
+#[cfg(test)]
+mod tests;
 mod validate;
 mod wal;
 pub(crate) mod writeout;
@@ -536,6 +538,10 @@ fn recover(
         }
     }
 
+    // The pages must be durable before the WAL is gone: once it is truncated, nothing else
+    // holds them.
+    ht_fd.sync_all()?;
+
     // Finally, we collapse the WAL file and fsync.
     writeout::truncate_wal(wal_fd, true)?;
 
@@ -596,7 +602,8 @@ impl PageLoader {
         let bucket = loop {
             match load.probe_sequence.next(&self.meta_map) {
                 ProbeResult::Tombstone(_) => continue,
-                ProbeResult::Empty(_) => return false,
+                // Every bucket the page could be in has been looked at.
+                ProbeResult::Empty(_) | ProbeResult::Exhausted => return false,
                 ProbeResult::PossibleHit(bucket) => break BucketIndex(bucket),
             }
         };
@@ -716,6 +723,8 @@ fn allocate_bucket_raw(
                 meta_map.set_full(bucket as usize, probe_seq.hash);
                 return Some(BucketIndex(bucket));
             }
+            // No bucket the page could go to is free.
+            ProbeResult::Exhausted => return None,
         }
     }
 }
@@ -741,6 +750,8 @@ enum ProbeResult {
     PossibleHit(u64),
     Empty(u64),
     Tombstone(u64),
+    /// The sequence has visited every bucket it can reach.
+    Exhausted,
 }
 
 impl ProbeSequence {
@@ -760,6 +771,15 @@ impl ProbeSequence {
     // probe until there is a possible hit or an empty bucket is found
     fn next(&mut self, meta_map: &MetaMap) -> ProbeResult {
         loop {
+            // Triangular probing visits every bucket it can reach within as many steps as
+            // there are buckets: after that it only returns to them. Without this bound, a
+            // search for an absent page, or for a free bucket, never ends once none of the
+            // buckets it can reach is empty: tombstones are never turned back into empty
+            // buckets.
+            if self.step >= meta_map.len() as u64 {
+                return ProbeResult::Exhausted;
+            }
+
             // Triangular probing
             self.bucket += self.step;
             self.step += 1;
