@@ -633,9 +633,7 @@ impl Workload {
             }
         } else {
             let ToSupervisor::RollbackResponse { outcome } = rollback_outcome else {
-                return Err(anyhow::anyhow!(
-                    "Rollback did not execute successfully"
-                ));
+                return Err(anyhow::anyhow!("Rollback did not execute successfully"));
             };
 
             let was_enospc_enabled = self.enabled_enospc;
