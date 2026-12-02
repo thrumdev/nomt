@@ -242,7 +242,7 @@ fn exec_leaf_stage(
 
     let bbn_index = &TREE_DATA.bbn_index;
     let leaf_cache = LeafCache::new(commit_concurrency, 1024, Metrics::new(false));
-    let leaf_page_numbers = leaf_page_numbers(&bbn_index, changeset.keys().cloned());
+    let leaf_page_numbers = leaf_page_numbers(bbn_index, changeset.keys().cloned());
 
     let io_handle = IO_POOL.make_handle();
     let leaf_stage_output = super::leaf_stage::run(

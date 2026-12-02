@@ -426,7 +426,7 @@ impl<T: HashAlgorithm> Nomt<T> {
         // Only now consume the log: a failure above leaves the store usable, so it must leave
         // the log as it was. A failure below poisons the store.
         rollback.truncate(n)?;
-        finished.commit(&self)?;
+        finished.commit(self)?;
 
         Ok(())
     }

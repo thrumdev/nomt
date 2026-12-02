@@ -126,7 +126,7 @@ fn apply_bbn_changes(
     output.submitted_io += worker_output.branches_tracker.extra_freed.len();
     output
         .freed_pages
-        .extend(worker_output.branches_tracker.extra_freed.drain(..));
+        .append(&mut worker_output.branches_tracker.extra_freed);
 }
 
 // Branch changeset is created by aggregating the outcomes of multiple workers,

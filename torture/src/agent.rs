@@ -411,7 +411,7 @@ impl Agent {
             || {
                 let session = nomt.begin_session(SessionParams::default());
                 read_concurrently(&session, &reads, read_concurrency);
-                session.finish(actuals)?.commit(&nomt)
+                session.finish(actuals)?.commit(nomt)
             },
             "Panic in commit",
         );

@@ -1135,8 +1135,8 @@ mod tests {
         // The manifest may point at an expired record whose segment was already pruned.
         let h = TestHarness::new()?;
         h.new_segment(2)?
-            .write_record(2, &vec![2u8; 10])?
-            .write_record(3, &vec![3u8; 10])?
+            .write_record(2, &[2u8; 10])?
+            .write_record(3, &[3u8; 10])?
             .write()?;
         let (_log, records) = h.open_log(default_max_segment_size(), 1, 3)?;
         assert_eq!(

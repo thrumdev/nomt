@@ -532,8 +532,8 @@ mod tests {
                         let value = (bytes[source_bit / 8] >> (7 - source_bit % 8)) & 1;
                         expected[bit / 8] |= value << (7 - bit % 8);
                     }
-                    let maybe_prefix =
-                        (prefix_len != 0).then_some((&prefix[..(prefix_len + 7) / 8], prefix_len));
+                    let maybe_prefix = (prefix_len != 0)
+                        .then_some((&prefix[..prefix_len.div_ceil(8)], prefix_len));
                     assert_eq!(
                         super::reconstruct_key(maybe_prefix, (source_bytes, source_start, len)),
                         expected,

@@ -425,7 +425,7 @@ fn source_byte_len(bit_start: usize, bit_len: usize) -> usize {
     if bit_len == 0 {
         0
     } else {
-        ((bit_start + bit_len + 7) / 8).next_multiple_of(8)
+        (bit_start + bit_len).div_ceil(8).next_multiple_of(8)
     }
 }
 
@@ -528,7 +528,7 @@ impl BranchNodeBuilder {
 
         let prefix_len = self.branch.prefix_len() as usize;
         for (base_index, (base_cell, cell)) in (from..to).zip(
-            (&base.view().cells()[from..to])
+            base.view().cells()[from..to]
                 .iter()
                 .zip(&mut self.branch.cells_mut()[self.index..self.index + n_items]),
         ) {

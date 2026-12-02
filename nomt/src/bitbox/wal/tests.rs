@@ -119,6 +119,7 @@ fn wal_file_with(contents: &[u8]) -> (tempfile::TempDir, std::fs::File) {
         .read(true)
         .write(true)
         .create(true)
+        .truncate(true)
         .open(tempdir.path().join("wal"))
         .unwrap();
     wal_fd.write_all(contents).unwrap();
