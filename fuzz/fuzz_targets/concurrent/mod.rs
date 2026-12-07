@@ -56,6 +56,7 @@ pub fn run(data: &[u8], mode: Mode) {
         history: matches!(mode, Mode::Ordered).then(|| {
             Mutex::new(History {
                 roots: VecDeque::from([TERMINATOR]),
+                version: 0,
                 cap: plan.config.rollback_log_len as usize,
             })
         }),
@@ -109,6 +110,9 @@ struct Tracker {
 /// The roots the rollback log can still return to, oldest first, ending with the current root.
 struct History {
     roots: VecDeque<Root>,
+    /// Counts the commits and rollbacks that changed the root, like NOMT does. A session is stale
+    /// once it moved, even if the root has since returned to the same value.
+    version: u64,
     cap: usize,
 }
 
@@ -223,9 +227,13 @@ impl Ctx<'_> {
         } else {
             WitnessMode::disabled()
         };
+        // Holding the history lock, no commit or rollback is in flight, so the version matches
+        // the root the session begins on.
+        let history = self.tracker.history.as_ref().map(|h| h.lock().unwrap());
         let session = self
             .db
             .begin_session(SessionParams::default().witness_mode(witness));
+        let version = history.map(|h| h.version);
         let prev = session.prev_root().into_inner();
         let base = self.tracker.state(&prev);
         let mut actuals = BTreeMap::<KeyPath, KeyReadWrite>::new();
@@ -320,10 +328,17 @@ impl Ctx<'_> {
 
         // The session's read guard is gone, so other threads can commit in this window.
         pause(pause_us);
-        self.commit(prev, root, finished, how);
+        self.commit(prev, version, root, finished, how);
     }
 
-    fn commit(&self, prev: Root, root: Root, finished: FinishedSession, how: How) {
+    fn commit(
+        &self,
+        prev: Root,
+        version: Option<u64>,
+        root: Root,
+        finished: FinishedSession,
+        how: How,
+    ) {
         let history = self.tracker.history.as_ref().map(|h| h.lock().unwrap());
         let result = match how {
             How::Blocking => finished.commit(self.db),
@@ -338,7 +353,7 @@ impl Ctx<'_> {
             // No one else can commit or roll back while we hold the history lock.
             assert_eq!(
                 result.is_ok(),
-                history.current() == prev,
+                Some(history.version) == version,
                 "commit result {result:?} disagrees with whether the root moved"
             );
         }
@@ -347,6 +362,9 @@ impl Ctx<'_> {
                 self.tracker.transitions.lock().unwrap().push((prev, root));
                 if let Some(mut history) = history {
                     assert_eq!(self.db.root().into_inner(), root);
+                    if root != prev {
+                        history.version += 1;
+                    }
                     history.push(root);
                 }
             }
@@ -379,6 +397,9 @@ impl Ctx<'_> {
             history.roots.pop_back();
         }
         let to = history.current();
+        if to != from {
+            history.version += 1;
+        }
         assert_eq!(
             self.db.root().into_inner(),
             to,
