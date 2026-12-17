@@ -172,7 +172,14 @@ fn run_worker(page_pool: PagePool, command_rx: Receiver<IoPacket>) {
             submit_queue.sync();
         }
 
-        let wait = if pending.len() == MAX_IN_FLIGHT { 1 } else { 0 };
+        // With I/O in flight and nothing new to submit, block for a completion: polling with
+        // zero submissions keeps the CPU from the kernel's direct I/O completion work.
+        let idle = !to_submit && !pending.is_empty();
+        let wait = if idle || pending.len() == MAX_IN_FLIGHT {
+            1
+        } else {
+            0
+        };
 
         // Do submit handling EINTR.
         loop {
@@ -228,7 +235,108 @@ fn completion_result(kind: &IoKind, io_uring_res: i32) -> IoKindResult {
 
 #[cfg(test)]
 mod tests {
-    use super::{completion_result, IoKind, IoKindResult, PagePool, PAGE_SIZE};
+    use super::{completion_result, IoKind, IoKindResult, PagePool, MAX_IN_FLIGHT, PAGE_SIZE};
+    use crate::io::{start_io_pool, CompleteIo, IoCommand, IoHandle, IoPool};
+    use std::{io::Write as _, os::fd::AsRawFd, time::Duration};
+
+    // Reads on a pipe complete only when the test writes, so the test decides when the worker
+    // has I/O in flight.
+    fn read(pool: &IoPool, pipe: &std::io::PipeReader, user_data: u64) -> IoCommand {
+        let page = pool.page_pool().alloc_fat_page();
+        IoCommand {
+            kind: IoKind::Read(pipe.as_raw_fd(), 0, page),
+            user_data,
+        }
+    }
+
+    fn complete(io: &IoHandle) -> CompleteIo {
+        let complete = io.receiver().recv_timeout(Duration::from_secs(30)).unwrap();
+        complete.result.as_ref().unwrap();
+        complete
+    }
+
+    #[test]
+    fn idle_worker_waits_for_in_flight_completion() {
+        let mut pool = start_io_pool(1, PagePool::new());
+        let io = pool.make_handle();
+        let (a_rx, mut a_tx) = std::io::pipe().unwrap();
+        let (b_rx, mut b_tx) = std::io::pipe().unwrap();
+        b_tx.write_all(&[2; PAGE_SIZE]).unwrap();
+
+        io.send(read(&pool, &a_rx, 1)).unwrap();
+        // Let the worker submit A and find nothing more to submit.
+        std::thread::sleep(Duration::from_millis(100));
+        io.send(read(&pool, &b_rx, 2)).unwrap();
+        // The cost of waiting: B is readable, but the lone worker sleeps until A completes.
+        assert!(io
+            .receiver()
+            .recv_timeout(Duration::from_millis(100))
+            .is_err());
+
+        a_tx.write_all(&[1; PAGE_SIZE]).unwrap();
+        for _ in 0..2 {
+            let CompleteIo { command, .. } = complete(&io);
+            let user_data = command.user_data;
+            assert_eq!(command.kind.unwrap_buf()[..], [user_data as u8; PAGE_SIZE]);
+        }
+        pool.shutdown();
+    }
+
+    #[test]
+    fn full_queue_drains() {
+        const READS: usize = MAX_IN_FLIGHT + 100;
+        let mut pool = start_io_pool(1, PagePool::new());
+        let io = pool.make_handle();
+        let (rx, mut tx) = std::io::pipe().unwrap();
+
+        for i in 0..READS {
+            io.send(read(&pool, &rx, i as u64)).unwrap();
+        }
+        for i in 0..READS {
+            tx.write_all(&[i as u8; PAGE_SIZE]).unwrap();
+        }
+        for _ in 0..READS {
+            let page = complete(&io).command.kind.unwrap_buf();
+            assert!(page.iter().all(|byte| *byte == page[0]));
+        }
+        pool.shutdown();
+    }
+
+    #[test]
+    fn short_read_is_retried() {
+        let mut pool = start_io_pool(1, PagePool::new());
+        let io = pool.make_handle();
+        let (rx, mut tx) = std::io::pipe().unwrap();
+
+        io.send(read(&pool, &rx, 0)).unwrap();
+        tx.write_all(&[1; 100]).unwrap();
+        // Let the short read complete, so the next write lands on the retry.
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(io.try_recv().is_err());
+        tx.write_all(&[2; PAGE_SIZE]).unwrap();
+
+        assert_eq!(complete(&io).command.kind.unwrap_buf()[..], [2; PAGE_SIZE]);
+        pool.shutdown();
+    }
+
+    #[test]
+    fn shutdown_waits_for_in_flight_io() {
+        let mut pool = start_io_pool(3, PagePool::new());
+        let io = pool.make_handle();
+        let (rx, mut tx) = std::io::pipe().unwrap();
+
+        io.send(read(&pool, &rx, 0)).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            tx.write_all(&[1; PAGE_SIZE]).unwrap();
+        });
+        // Disconnects the workers while one of them sleeps on the read.
+        pool.shutdown();
+
+        io.try_recv().unwrap().result.unwrap();
+        writer.join().unwrap();
+    }
 
     fn set_errno(errno: i32) {
         unsafe { *libc::__errno_location() = errno };
